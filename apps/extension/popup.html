@@ -43,6 +43,15 @@
       <div class="tab-meta"><strong id="tabtitle"></strong><span id="tabhost"></span></div>
     </section>
 
+    <section class="approval" id="approval" hidden role="alertdialog" aria-labelledby="approval-h">
+      <h3 id="approval-h">Your AI is asking permission</h3>
+      <p id="approval-text"></p>
+      <div class="approval-actions">
+        <button id="approve" class="btn primary" type="button">Approve</button>
+        <button id="deny" class="btn ghost" type="button">Deny</button>
+      </div>
+    </section>
+
     <section class="clients" id="clients-wrap" aria-labelledby="clients-h">
       <h3 id="clients-h">MCP clients on this PC</h3>
       <div id="clients" role="radiogroup" aria-labelledby="clients-h"></div>
@@ -69,6 +78,10 @@
       <label class="switch-row">
         <span class="switch-copy">Show AI cursor<small>See where it clicks, right on the page</small></span>
         <input id="cursor" class="switch" type="checkbox" role="switch" checked>
+      </label>
+      <label class="switch-row">
+        <span class="switch-copy">Auto-connect on this site<small>Joins a free client when the page loads</small></span>
+        <input id="auto" class="switch" type="checkbox" role="switch">
       </label>
       <details>
         <summary>Advanced</summary>

@@ -63,6 +63,24 @@ export function extractExpression(kind: ExtractKind, selector?: string): string 
   return `(() => { ${cap} const root = ${root}; if (!root) return { error: 'selector matched nothing' }; return { data: ${bodies[kind]} }; })()`;
 }
 
+export type TabRow = { id: number; title: string; url: string; current: boolean };
+/** Tabs the AI may use: the one the user connected plus tabs it opened itself. Nothing else is visible. */
+export type TabsApi = {
+  list(): Promise<TabRow[]>;
+  open(url: string): Promise<TabRow>;
+  switchTo(id: number): Promise<TabRow>;
+  close(id: number): Promise<void>;
+};
+
+/** Only plain web pages: never chrome://, file:, javascript:, data: ... */
+export const isWebUrl = (u: unknown): u is string => {
+  try {
+    return typeof u === "string" && /^https?:$/.test(new URL(u).protocol);
+  } catch {
+    return false;
+  }
+};
+
 /** Newest-last filter used by browser_get_network. */
 export function filterNetwork(
   log: NetEntry[],
@@ -81,6 +99,9 @@ export type HandlerDeps = {
   cdp: Cdp;
   consoleLog: () => ConsoleEntry[];
   networkLog?: () => NetEntry[];
+  /** Ask the user to approve a risky action (JOLT_POLICY=ask). Default: deny, so nothing slips through. */
+  approve?: (summary: string) => Promise<boolean>;
+  tabs?: TabsApi;
   limits?: Partial<SnapshotLimits>;
   /** Draw the visible AI cursor on click/hover. Defaults to on. */
   showCursor?: () => boolean;
@@ -92,7 +113,7 @@ const MAX_VALUE_CHECKS = 50;
 const SCROLL_PAGE_FRACTION = 0.8;
 const FILE_CHOOSER_TIMEOUT_MS = 5_000;
 
-export function createHandlers({ cdp, consoleLog, networkLog = () => [], limits, showCursor = () => true }: HandlerDeps) {
+export function createHandlers({ cdp, consoleLog, networkLog = () => [], approve = async () => false, tabs, limits, showCursor = () => true }: HandlerDeps) {
   let refs = new Map<string, number>();
   let refMeta = new Map<string, { role: string; name: string }>();
 
@@ -476,6 +497,30 @@ export function createHandlers({ cdp, consoleLog, networkLog = () => [], limits,
       const { data } = await cdp.send<{ data: string }>("Page.printToPDF", { printBackground: true });
       return data;
     },
+    browser_tabs: async (p: Payload) => {
+      if (!tabs) throw new Error("Tab control is not available.");
+      const id = Number.isInteger(p.tabId) ? (p.tabId as number) : undefined;
+      switch (p.op) {
+        case "list":
+          return tabs.list();
+        case "open":
+          if (!isWebUrl(p.url)) throw new Error("open needs an http(s) URL.");
+          return tabs.open(p.url);
+        case "switch":
+          if (id === undefined) throw new Error("switch needs a tabId.");
+          return tabs.switchTo(id);
+        case "close":
+          if (id === undefined) throw new Error("close needs a tabId.");
+          await tabs.close(id);
+          return { closed: id };
+        default:
+          throw new Error(`Unknown tabs op "${String(p.op)}"`);
+      }
+    },
+    browser_approval: async (p: Payload) => {
+      const summary = typeof p.summary === "string" ? p.summary.slice(0, 200) : "";
+      return { approved: summary !== "" && (await approve(summary)) === true };
+    },
     browser_get_network: async (p: Payload) =>
       filterNetwork(networkLog(), {
         filter: typeof p.filter === "string" ? p.filter : undefined,
@@ -501,4 +546,4 @@ export function createHandlers({ cdp, consoleLog, networkLog = () => [], limits,
   return handlers;
 }
 
-export const CAPABILITIES = ["snapshotBundle", "waitFor", "scroll", "snapshotMode", "upload", "network", "extract", "pdf"] as const;
+export const CAPABILITIES = ["snapshotBundle", "waitFor", "scroll", "snapshotMode", "upload", "network", "extract", "pdf", "approval", "tabs"] as const;

@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { BrowserMcpError } from "@/errors";
 import type { Context } from "@/context";
-import { enforcePolicy, readPolicy, uploadPathAllowed } from "@/policy";
+import { approvalSummary, enforcePolicy, needsApproval, readPolicy, uploadPathAllowed } from "@/policy";
 
 const element = z.object({
   element: z.string().describe(
@@ -85,6 +85,24 @@ async function checkUploadPaths(paths: string[]): Promise<void> {
   }
 }
 
+const APPROVAL_WAIT_MS = 65_000; // a little over the extension's own 60 s, which answers "denied"
+
+/** JOLT_POLICY=ask: block until the user clicks Approve in the popup. No answer or no support = denied. */
+async function requireApproval(context: Context, a: Action): Promise<void> {
+  const fail = (message: string, hint: string) => new BrowserMcpError("BLOCKED", message, a.action, hint);
+  if (!(await context.requireLink()).has("approval")) {
+    throw fail("This action needs the user's approval, but the connected extension cannot ask.", "Update the Jolt extension, or restart the server without JOLT_POLICY=ask.");
+  }
+  const reply = (await context.sendCustom(
+    "browser_approval",
+    { summary: approvalSummary(a) },
+    { timeoutMs: APPROVAL_WAIT_MS },
+  )) as { approved?: boolean };
+  if (reply?.approved !== true) {
+    throw fail(`The user did not approve: ${approvalSummary(a)}.`, "Do not retry. Ask the user whether they want this done.");
+  }
+}
+
 /**
  * Executes one primitive and returns a short human-readable status line.
  * A timeout on a state-changing action means the outcome is unknown (the page may still have
@@ -96,6 +114,7 @@ export async function perform(
   opts: { deadlineMs?: number } = {},
 ): Promise<string> {
   enforcePolicy(policy, a.action, a.action === "navigate" ? a.url : undefined);
+  if (policy.mode === "ask" && needsApproval(a)) await requireApproval(context, a);
   try {
     const done = await performRaw(context, a, opts);
     context.record?.(done); // optional: test doubles of Context have no activity log

@@ -73,3 +73,25 @@ export function friendlyAttachError(message: string): string {
   if (/no tab with given id|no such tab/i.test(message)) return "That tab was closed.";
   return message;
 }
+
+export const MAX_AUTO_SITES = 50;
+
+/** Host of an http(s) URL, lowercase; undefined for anything else (chrome://, file:, garbage). */
+export function hostOf(url: string | undefined): string | undefined {
+  try {
+    const u = new URL(url ?? "");
+    return u.protocol === "http:" || u.protocol === "https:" ? u.hostname.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Which server an auto-connecting tab may join without asking: a free one whose AI is waiting for a
+ * tab, or the only free one. With several free sessions and none waiting we do NOT guess, because
+ * handing a tab to the wrong session is worse than asking.
+ */
+export function autoTarget(servers: ServerInfo[]): ServerInfo | undefined {
+  const free = servers.filter((s) => !s.connected);
+  return free.find((s) => s.wanting) ?? (free.length === 1 ? free[0] : undefined);
+}

@@ -301,3 +301,9 @@ footer .dot { opacity: 0.5; }
 .activity ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; max-height: 96px; overflow: auto; }
 .activity li { font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 3px 8px; border-left: 2px solid var(--line-strong); background: var(--ink-2); border-radius: 0 6px 6px 0; }
 .activity li:first-child { color: #e8ecf5; border-left-color: var(--volt); }
+
+/* Approval card: the one thing in the popup that must not be missed */
+.approval { margin: 0 0 10px; padding: 12px; border: 1px solid #FFB020; border-radius: 12px; background: rgba(255, 176, 32, 0.08); }
+.approval h3 { margin: 0 0 4px; font-size: 13px; color: #FFB020; }
+.approval p { margin: 0 0 10px; font-size: 13px; word-break: break-word; }
+.approval-actions { display: flex; gap: 8px; }

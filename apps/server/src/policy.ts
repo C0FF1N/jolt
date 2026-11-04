@@ -14,14 +14,15 @@ import { BrowserMcpError } from "@/errors";
  * link can still leave the allowed sites, so pair this with read-only for strict sessions.
  */
 export type Policy = {
-  mode: "standard" | "read-only";
+  mode: "standard" | "read-only" | "ask";
   allowedHosts: string[];
   /** JOLT_UPLOAD_DIRS: when set, upload_file only accepts files inside these folders. */
   uploadDirs: string[];
 };
 
 export function readPolicy(get: (name: string) => string | undefined = env): Policy {
-  const mode = get("POLICY")?.trim().toLowerCase() === "read-only" ? "read-only" : "standard";
+  const raw = get("POLICY")?.trim().toLowerCase();
+  const mode = raw === "read-only" || raw === "ask" ? raw : "standard";
   const allowedHosts = (get("ALLOWED_HOSTS") ?? "")
     .split(",")
     .map((h) => h.trim().toLowerCase())
@@ -42,6 +43,29 @@ export function uploadPathAllowed(file: string, dirs: string[]): boolean {
     const rel = relative(d, target);
     return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
   });
+}
+
+/** Element names that suggest an irreversible or money/identity action. */
+const RISKY_NAME = /\b(submit|pay|buy|purchase|order|checkout|delete|remove|confirm|send|publish|post|transfer|withdraw|subscribe|sign ?out|log ?out|deactivate|unsubscribe)\b/i;
+
+/**
+ * JOLT_POLICY=ask: which actions need the user's click first. Uploads always; a click/hover-free
+ * judgement on the element's name for clicks, and typing that submits. Typed text is never inspected
+ * or shown. Pure so it can be tested.
+ */
+export function needsApproval(a: { action: string; element?: string; submit?: boolean }): boolean {
+  if (a.action === "upload_file") return true;
+  if (a.action === "click") return RISKY_NAME.test(a.element ?? "");
+  if (a.action === "type") return a.submit === true && RISKY_NAME.test(a.element ?? "") ;
+  return false;
+}
+
+/** One line for the approval card; never includes typed text or file contents. */
+export function approvalSummary(a: { action: string; element?: string; paths?: string[]; submit?: boolean }): string {
+  const el = (a.element ?? "element").slice(0, 80);
+  if (a.action === "upload_file") return `Upload ${a.paths?.length ?? 0} file(s) to "${el}"`;
+  if (a.action === "type") return `Type into "${el}" and submit`;
+  return `Click "${el}"`;
 }
 
 const READ_ONLY_ALLOWED = new Set(["scroll", "wait", "wait_for"]);

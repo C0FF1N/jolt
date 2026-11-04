@@ -27,7 +27,7 @@ function setupExitWatchdog(server: Server) {
 
 const commonTools: Tool[] = [common.pressKey, common.scroll, common.wait, common.waitFor];
 
-const customTools: Tool[] = [custom.getConsoleLogs, custom.getNetwork, custom.extract, custom.savePdf, custom.screenshot];
+const customTools: Tool[] = [custom.getConsoleLogs, custom.getNetwork, custom.tabs, custom.extract, custom.savePdf, custom.screenshot];
 
 const snapshotTools: Tool[] = [
   common.navigate(true),
@@ -52,7 +52,7 @@ const snapshotTools: Tool[] = [
  */
 const PROFILES: Record<string, string[]> = {
   core: ["browser_navigate", "browser_go_back", "browser_go_forward", "browser_snapshot", "browser_find", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_wait_for", "browser_batch"],
-  forms: ["browser_macro", "browser_select_option", "browser_upload_file", "browser_hover"],
+  forms: ["browser_tabs", "browser_macro", "browser_select_option", "browser_upload_file", "browser_hover"],
   diagnostics: ["browser_screenshot", "browser_extract", "browser_save_pdf", "browser_get_console_logs", "browser_get_network", "browser_wait"],
 };
 

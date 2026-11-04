@@ -1,5 +1,5 @@
 import { cursorExpression } from "./cursor";
-import { CAPABILITIES, type Cdp, type ConsoleEntry, type NetEntry, createHandlers, sanitizeUrl } from "./handlers";
+import { CAPABILITIES, type Cdp, type ConsoleEntry, type NetEntry, type TabRow, type TabsApi, createHandlers, sanitizeUrl } from "./handlers";
 import {
   ARMED_MAX_MS,
   DEFAULT_PORT,
@@ -8,6 +8,9 @@ import {
   WAKE_ALARM,
   backoffMs,
   friendlyAttachError,
+  autoTarget,
+  hostOf,
+  isAutomatable,
   isValidPort,
   pickServer,
 } from "./policy";
@@ -78,10 +81,108 @@ let nextRetryAt: number | undefined;
 let serverInfo: ServerInfo | undefined;
 let rttMs: number | undefined;
 let cursorOn = true;
+let autoSites: string[] = []; // hosts the user chose to auto-connect (opt-in per site)
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
 let pongTimer: ReturnType<typeof setTimeout> | undefined;
 const consoleBuf: ConsoleEntry[] = [];
+const APPROVAL_TIMEOUT_MS = 60_000;
+/** One approval at a time (the server serialises state-changing actions); anything else is denied. */
+let pendingApproval: { id: string; summary: string; settle: (ok: boolean) => void } | undefined;
+
+function settleApproval(id: string, ok: boolean) {
+  if (pendingApproval?.id === id) pendingApproval.settle(ok);
+}
+
+/** Show the request in the popup and wait for Approve/Deny; silence for a minute counts as Deny. */
+function askUser(summary: string): Promise<boolean> {
+  if (pendingApproval) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const id = crypto.randomUUID();
+    const timer = setTimeout(() => done(false), APPROVAL_TIMEOUT_MS);
+    const done = (ok: boolean) => {
+      clearTimeout(timer);
+      if (pendingApproval?.id === id) pendingApproval = undefined;
+      publish();
+      resolve(ok);
+    };
+    pendingApproval = { id, summary, settle: done };
+    publish();
+    chrome.action.openPopup().catch(() => undefined); // not always allowed; the "?" badge still shows
+  });
+}
+
+/** Tabs the AI may see and use: the connected tab ("home") and tabs it opened itself. */
+const ownedTabs = new Set<number>();
+let homeTab: number | undefined;
+const MAX_OWNED_TABS = 10;
+const LOAD_WAIT_MS = 15_000;
+
+async function tabRow(id: number): Promise<TabRow> {
+  const t = await chrome.tabs.get(id);
+  return { id, title: (t.title ?? "").slice(0, 120), url: (t.url ?? "").slice(0, 200), current: id === tabId };
+}
+
+/** Move the debugger and the AI's attention to another owned tab (refs and logs do not carry over). */
+async function retarget(newId: number): Promise<void> {
+  const old = tabId;
+  await releaseTab();
+  tabId = newId;
+  consoleBuf.length = 0;
+  clearNetwork();
+  handlers = newHandlers();
+  try {
+    await withTimeout(prepareTab(newId), ATTACH_TIMEOUT_MS, "The tab did not respond to the debugger.");
+  } catch (e) {
+    if (old !== undefined) {
+      tabId = old; // put the AI back where it was rather than leave it attached to nothing
+      handlers = newHandlers();
+      await prepareTab(old).catch(() => undefined);
+    }
+    throw e;
+  }
+  await saveSession();
+  publish();
+}
+
+const tabsApi: TabsApi = {
+  async list() {
+    const rows: TabRow[] = [];
+    for (const id of [...ownedTabs]) {
+      try {
+        rows.push(await tabRow(id));
+      } catch {
+        ownedTabs.delete(id); // closed by the user
+      }
+    }
+    return rows;
+  },
+  async open(url) {
+    if (ownedTabs.size >= MAX_OWNED_TABS) throw new Error(`At most ${MAX_OWNED_TABS} tabs at once; close one first.`);
+    const t = await chrome.tabs.create({ url, active: false });
+    if (t.id === undefined) throw new Error("Chrome did not open the tab.");
+    ownedTabs.add(t.id);
+    await retarget(t.id);
+    const until = Date.now() + LOAD_WAIT_MS;
+    while (Date.now() < until && (await chrome.tabs.get(t.id)).status !== "complete") {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return tabRow(t.id);
+  },
+  async switchTo(id) {
+    if (!ownedTabs.has(id)) throw new Error(`Tab ${id} is not one Jolt may use. Call list first.`);
+    if (id !== tabId) await retarget(id);
+    return tabRow(id);
+  },
+  async close(id) {
+    if (!ownedTabs.has(id)) throw new Error(`Tab ${id} is not one Jolt may use. Call list first.`);
+    if (id === homeTab) throw new Error("This is the tab you connected; only you can close it.");
+    if (id === tabId && homeTab !== undefined) await retarget(homeTab);
+    ownedTabs.delete(id);
+    await chrome.tabs.remove(id).catch(() => undefined);
+  },
+};
+
 const MAX_NETWORK = 300;
 const netBuf: (NetEntry & { id: string; t0: number })[] = [];
 const netById = new Map<string, (typeof netBuf)[number]>();
@@ -111,6 +212,7 @@ function status(): Status {
     rttMs,
     attempt: waiting ? attempt : undefined,
     nextRetryAt: waiting ? nextRetryAt : undefined,
+    approval: pendingApproval ? { id: pendingApproval.id, summary: pendingApproval.summary } : undefined,
   };
 }
 
@@ -124,8 +226,8 @@ const BADGE: Record<ConnState, { text: string; bg: string; title: string }> = {
 
 function publish() {
   const b = BADGE[state];
-  void chrome.action.setBadgeText({ text: b.text });
-  void chrome.action.setBadgeBackgroundColor({ color: b.bg });
+  void chrome.action.setBadgeText({ text: pendingApproval ? "?" : b.text });
+  void chrome.action.setBadgeBackgroundColor({ color: pendingApproval ? "#FFB020" : b.bg });
   void chrome.action.setBadgeTextColor({ color: "#0B0D10" });
   void chrome.action.setTitle({ title: `Jolt: ${b.title}` });
   const push: Push = { type: "status", status: status() };
@@ -211,6 +313,8 @@ const newHandlers = () =>
     cdp,
     consoleLog: () => [...consoleBuf],
     networkLog: () => netBuf.map(({ id: _id, t0: _t0, ...rest }) => rest),
+    approve: askUser,
+    tabs: tabsApi,
     showCursor: () => cursorOn,
   });
 // Recreated on every connect so element refs never carry over between tabs/sessions.
@@ -246,6 +350,7 @@ chrome.debugger.onDetach.addListener((source) => {
   });
 });
 chrome.tabs.onRemoved.addListener((id) => {
+  ownedTabs.delete(id);
   if (id === tabId) {
     void serial(async () => {
       if (tabId === id) await disconnectNow();
@@ -570,6 +675,9 @@ async function connectNow(targetTab: number, requestedPort?: number, prefer?: nu
   consoleBuf.length = 0; // never expose another tab's/session's console output
   handlers = newHandlers();
   tabId = targetTab;
+  homeTab = targetTab;
+  ownedTabs.clear();
+  ownedTabs.add(targetTab);
   targetPort = requestedPort;
   userPinned = requestedPort !== undefined;
   preferPort = isValidPort(prefer) ? prefer : undefined;
@@ -615,6 +723,8 @@ async function disconnectNow() {
   }
   await releaseTab();
   tabId = undefined;
+  homeTab = undefined;
+  ownedTabs.clear();
   targetPort = undefined;
   userPinned = false;
   preferPort = undefined;
@@ -642,6 +752,8 @@ async function resumeNow() {
     return;
   }
   tabId = session.tabId;
+  homeTab = session.tabId;
+  ownedTabs.add(session.tabId);
   targetPort = session.port;
   linkedClient = session.client ?? null;
   activePort = session.port ?? lastPort ?? DEFAULT_PORT;
@@ -668,6 +780,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.pairingCode) {
     pairingCode = isPairingCode(changes.pairingCode.newValue) ? changes.pairingCode.newValue : undefined;
   }
+  if (area === "local" && changes.autoSites) {
+    autoSites = Array.isArray(changes.autoSites.newValue) ? changes.autoSites.newValue.filter((h: unknown) => typeof h === "string") : [];
+  }
   if (area !== "local" || !changes.showCursor) return;
   cursorOn = changes.showCursor.newValue !== false;
   if (!cursorOn && attachedByUs) {
@@ -677,17 +792,31 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Registered before the initial resume so a popup status query is answered after it settles.
 const ready = serial(async () => {
-  const saved = (await chrome.storage.local.get(["showCursor", "lastPort", "pairingCode"])) as {
+  const saved = (await chrome.storage.local.get(["showCursor", "lastPort", "pairingCode", "autoSites"])) as {
+    autoSites?: string[];
     showCursor?: boolean;
     lastPort?: number;
     pairingCode?: string;
   };
   cursorOn = saved.showCursor !== false;
+  autoSites = Array.isArray(saved.autoSites) ? saved.autoSites.filter((h) => typeof h === "string") : [];
   pairingCode = isPairingCode(saved.pairingCode) ? saved.pairingCode : undefined;
   lastPort = isValidPort(saved.lastPort) ? saved.lastPort : undefined;
   await resumeNow();
   publish();
 }).catch(() => undefined); // a failed init must not leave the popup waiting forever
+
+/** Opt-in auto-connect: a listed site that finishes loading joins a free, unambiguous server by itself. */
+chrome.tabs.onUpdated.addListener((id, info, tab) => {
+  if (info.status !== "complete") return;
+  const host = hostOf(tab.url);
+  if (!host || !autoSites.includes(host)) return;
+  void serial(async () => {
+    if (wanted || state !== "idle" || !isAutomatable(tab.url)) return;
+    const target = autoTarget(await scanPorts());
+    if (target) await connectNow(id, undefined, target.port).catch(() => undefined);
+  });
+});
 
 chrome.runtime.onMessage.addListener((msg: Request, _sender, sendResponse) => {
   (async () => {
@@ -707,6 +836,10 @@ chrome.runtime.onMessage.addListener((msg: Request, _sender, sendResponse) => {
         break;
       case "retry":
         await serial(retryNow);
+        break;
+      case "approve":
+        // Deliberately outside serial(): the action waiting on this answer is itself in flight.
+        if (typeof msg.id === "string") settleApproval(msg.id, msg.ok === true);
         break;
       case "scan":
         sendResponse({ ...status(), servers: await scanPorts() });

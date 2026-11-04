@@ -20,8 +20,14 @@ Status key: DONE, NEXT, LATER. Each item lists the touch points so it can be bui
 - **#5 Macros.** `browser_macro` save/run/list/delete, `find`-based steps, `{{vars}}`, stored in `JOLT_MACRO_DIR`.
 - **#9 Activity list.** Last 8 actions in `/info` and the popup. Pause/take-over is not built.
 
-Not built yet (honest status): #1 auto-connect, #8 approval prompts, #2 multi-tab, #6 site packs, #4 login
-awareness, `browser_download`, network blocking/fetch, network-idle waits.
+- **#8 Approval.** `JOLT_POLICY=ask`; popup Approve/Deny card; fail closed. Verified by unit tests only, not clicked in a real
+  popup yet.
+- **#1 Auto-connect.** Per-site opt-in; `autoTarget` refuses to guess. Unit-tested; not exercised in real Chrome yet.
+- **#2 Tabs (scoped version).** `browser_tabs` over an owned-tab set (connected tab + tabs the AI opened). One active tab at a
+  time, not parallel per-tab sessions. Verified in real Chrome (bench/src/real-tools.mjs).
+
+Not built yet (honest status): #6 site packs, #4 login awareness, `browser_download`, network blocking/fetch,
+network-idle waits, pause/take-over, true parallel multi-tab.
 
 ## Phase 1: no core change (each is one tool, wired like `upload_file`)
 Touch points per tool: `apps/extension/src/handlers.ts` (+ `CAPABILITIES`), `apps/server/src/tools/*`

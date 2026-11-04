@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, friendlyClientName, isValidPort, pickServer } from "./policy";
+import { DEFAULT_PORT, MAX_AUTO_SITES, friendlyClientName, hostOf, isAutomatable, isValidPort, pickServer } from "./policy";
 import type { Push, Request, ServerInfo, Status } from "./types";
 import { type ClientRow, clientRows, describe } from "./view-model";
 
@@ -25,6 +25,11 @@ const el = {
   port: $<HTMLInputElement>("port"),
   pairing: $<HTMLInputElement>("pairing"),
   ver: $("ver"),
+  auto: $<HTMLInputElement>("auto"),
+  approval: $("approval"),
+  approvalText: $("approval-text"),
+  approve: $<HTMLButtonElement>("approve"),
+  deny: $<HTMLButtonElement>("deny"),
   activity: $("activity"),
   activityList: $("activity-list"),
 };
@@ -143,6 +148,9 @@ function render() {
   el.hint.textContent = view.hint ?? "";
   renderTab();
   renderActivity();
+  renderAuto();
+  el.approval.hidden = !status.approval;
+  el.approvalText.textContent = status.approval?.summary ?? "";
 }
 
 /** The linked server's last few actions, newest first. Text only (textContent), never HTML. */
@@ -212,6 +220,24 @@ async function run(action: string) {
 
 el.primary.addEventListener("click", () => void run(el.primary.dataset.action ?? ""));
 el.retry.addEventListener("click", () => void run(el.retry.dataset.action ?? ""));
+let autoSites: string[] = [];
+/** The auto-connect switch follows the tab in front: on only if its host is listed. */
+function renderAuto() {
+  const host = isAutomatable(activeTab?.url) ? hostOf(activeTab?.url) : undefined;
+  el.auto.disabled = !host;
+  el.auto.checked = !!host && autoSites.includes(host);
+}
+el.auto.addEventListener("change", () => {
+  const host = hostOf(activeTab?.url);
+  if (!host) return;
+  const next = el.auto.checked ? [...new Set([...autoSites, host])].slice(-MAX_AUTO_SITES) : autoSites.filter((h) => h !== host);
+  autoSites = next;
+  void chrome.storage.local.set({ autoSites: next });
+});
+
+const answer = (ok: boolean) => status.approval && void ask({ type: "approve", id: status.approval.id, ok });
+el.approve.addEventListener("click", () => answer(true));
+el.deny.addEventListener("click", () => answer(false));
 el.cursor.addEventListener("change", () => void chrome.storage.local.set({ showCursor: el.cursor.checked }));
 el.pairing.addEventListener("change", () => {
   const v = el.pairing.value.trim().toLowerCase();
@@ -230,12 +256,14 @@ chrome.runtime.onMessage.addListener((m: Push) => {
 
 void (async () => {
   el.ver.textContent = `v${chrome.runtime.getManifest().version}`;
-  const saved = (await chrome.storage.local.get(["showCursor", "fixedPort", "lastPort", "pairingCode"])) as {
+  const saved = (await chrome.storage.local.get(["showCursor", "fixedPort", "lastPort", "pairingCode", "autoSites"])) as {
+    autoSites?: string[];
     pairingCode?: string | null;
     showCursor?: boolean;
     fixedPort?: number | null;
     lastPort?: number;
   };
+  autoSites = Array.isArray(saved.autoSites) ? saved.autoSites.filter((h) => typeof h === "string") : [];
   el.cursor.checked = saved.showCursor !== false;
   if (saved.pairingCode) el.pairing.value = saved.pairingCode;
   if (isValidPort(saved.fixedPort)) {

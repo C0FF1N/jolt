@@ -101,3 +101,63 @@ describe("browser_extract / browser_save_pdf handlers", () => {
     expect(await mk({ data: "JVBERg==" }).browser_save_pdf({})).toBe("JVBERg==");
   });
 });
+
+describe("browser_approval handler", () => {
+  const mk = (approve?: (s: string) => Promise<boolean>) =>
+    createHandlers({
+      cdp: { send: async () => ({}) as never, once: async () => ({}), tab: async () => ({ url: "", title: "" }) },
+      consoleLog: () => [],
+      approve,
+    });
+
+  it("denies by default and when the summary is missing", async () => {
+    expect(await mk().browser_approval({ summary: "Click Delete" })).toEqual({ approved: false });
+    expect(await mk(async () => true).browser_approval({})).toEqual({ approved: false });
+  });
+
+  it("returns what the user chose, with the summary clamped", async () => {
+    let seen = "";
+    const h = mk(async (s) => ((seen = s), true));
+    expect(await h.browser_approval({ summary: "x".repeat(500) })).toEqual({ approved: true });
+    expect(seen).toHaveLength(200);
+  });
+});
+
+import { isWebUrl, type TabsApi } from "./handlers";
+
+describe("browser_tabs handler", () => {
+  const calls: string[] = [];
+  const api: TabsApi = {
+    list: async () => [{ id: 1, title: "a", url: "https://a.com", current: true }],
+    open: async (u) => (calls.push(`open ${u}`), { id: 2, title: "", url: u, current: true }),
+    switchTo: async (id) => (calls.push(`switch ${id}`), { id, title: "", url: "", current: true }),
+    close: async (id) => void calls.push(`close ${id}`),
+  };
+  const h = createHandlers({
+    cdp: { send: async () => ({}) as never, once: async () => ({}), tab: async () => ({ url: "", title: "" }) },
+    consoleLog: () => [],
+    tabs: api,
+  });
+
+  it("only opens plain web pages", async () => {
+    expect(isWebUrl("https://a.com/x")).toBe(true);
+    for (const bad of ["chrome://settings", "file:///c:/x", "javascript:alert(1)", "data:text/html,x", "nope", 5]) {
+      expect(isWebUrl(bad)).toBe(false);
+      await expect(h.browser_tabs({ op: "open", url: bad })).rejects.toThrow(/http\(s\)/);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("requires an integer tabId and rejects unknown ops", async () => {
+    await expect(h.browser_tabs({ op: "switch" })).rejects.toThrow(/tabId/);
+    await expect(h.browser_tabs({ op: "close", tabId: "1" })).rejects.toThrow(/tabId/);
+    await expect(h.browser_tabs({ op: "wipe" })).rejects.toThrow(/Unknown/);
+    expect(await h.browser_tabs({ op: "close", tabId: 3 })).toEqual({ closed: 3 });
+    expect(await h.browser_tabs({ op: "list" })).toHaveLength(1);
+  });
+
+  it("is unavailable without an implementation", async () => {
+    const bare = createHandlers({ cdp: { send: async () => ({}) as never, once: async () => ({}), tab: async () => ({ url: "", title: "" }) }, consoleLog: () => [] });
+    await expect(bare.browser_tabs({ op: "list" })).rejects.toThrow(/not available/);
+  });
+});

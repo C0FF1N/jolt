@@ -36,7 +36,7 @@ console.log(`chromium ${chrome.version}, extension ${chrome.extensionId}, server
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [entry],
-  env: { ...process.env, JOLT_PORT: String(port) },
+  env: { ...process.env, JOLT_PORT: String(port), JOLT_SNAPSHOT: "full" },
   stderr: "inherit",
 });
 const client = new Client({ name: "smoke", version: "0" });
@@ -57,7 +57,7 @@ try {
   const btnRef = refOf(s, /button "Submit"[^\n]*\[ref=(e\d+)\]/);
   check("snapshot exposes refs for textbox and button", Boolean(emailRef && btnRef), s);
 
-  r = await call("browser_type", { element: "Email", ref: emailRef, text: "real@example.com", submit: false });
+  r = await call("browser_type", { element: "Email", ref: emailRef, text: "real@example.com", submit: false, snapshot: "none" });
   check("type succeeds", !r.isError, txt(r));
   r = await call("browser_click", { element: "Submit", ref: btnRef });
   s = txt(r);

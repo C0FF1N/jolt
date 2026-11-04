@@ -42,3 +42,23 @@ describe("policy", () => {
     expect(hostAllowed("not a url", allowed)).toBe(false);
   });
 });
+
+import { approvalSummary, needsApproval } from "./policy";
+
+describe("approval (JOLT_POLICY=ask)", () => {
+  it("asks for risky clicks and uploads, not for ordinary ones", () => {
+    expect(needsApproval({ action: "click", element: "Delete account" })).toBe(true);
+    expect(needsApproval({ action: "click", element: "Place order" })).toBe(true);
+    expect(needsApproval({ action: "upload_file" })).toBe(true);
+    expect(needsApproval({ action: "click", element: "Open menu" })).toBe(false);
+    expect(needsApproval({ action: "navigate" })).toBe(false);
+    expect(needsApproval({ action: "type", element: "Search", submit: true })).toBe(false);
+    expect(needsApproval({ action: "type", element: "Send message", submit: true })).toBe(true);
+  });
+
+  it("reads ask as a policy mode and never puts typed text in the summary", () => {
+    expect(readPolicy((n) => (n === "POLICY" ? "ASK" : undefined)).mode).toBe("ask");
+    const s = approvalSummary({ action: "type", element: "Send message", submit: true });
+    expect(s).toBe('Type into "Send message" and submit');
+  });
+});

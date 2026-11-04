@@ -14,6 +14,11 @@ project uses [Semantic Versioning](https://semver.org).
 - `browser_get_network` (request log, no bodies, token-like query values masked), `browser_extract` (tables, links,
   JSON-LD), `browser_save_pdf` (written to `JOLT_OUTPUT_DIR`), `browser_macro` (save/run/list/delete named routines with
   `{{vars}}`, elements located by role/text at run time), and `browser_snapshot` `diff: true`.
+- **`JOLT_POLICY=ask`**: uploads and clicks/submits on risky-named controls wait for Approve/Deny in the popup (fail closed:
+  timeout, or an extension that cannot ask, denies).
+- **Auto-connect on this site** (opt-in per host): joins a free server when the page loads; never guesses between sessions.
+- `browser_tabs` (list/open/switch/close) limited to the connected tab plus tabs the AI opened; http(s) only; read-only mode
+  and `JOLT_ALLOWED_HOSTS` apply.
 - `scripts/setup.mjs` allow-lists `mcp__jolt` in Claude Code settings so every tool stops prompting (`--no-allow` to skip).
 - **Pairing** (opt-in): `node scripts/pair.mjs` creates a shared secret; paste it in the popup (Advanced). Server and
   extension then prove they know it (mutual HMAC) before any command flows. Without it nothing changes.

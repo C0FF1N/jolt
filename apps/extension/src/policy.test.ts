@@ -112,3 +112,26 @@ describe("friendlyAttachError", () => {
     expect(friendlyAttachError("weird")).toBe("weird");
   });
 });
+
+import { autoTarget, hostOf } from "./policy";
+const free = (port: number, o: Partial<ServerInfo> = {}): ServerInfo => ({
+  name: "Jolt", version: "1", protocolVersion: 2, pid: 1, port, startedAt: 1, client: "claude-code", connected: false, ...o,
+});
+
+describe("auto-connect safety", () => {
+  it("only http(s) hosts count", () => {
+    expect(hostOf("https://Shop.Example.com/a?b=1")).toBe("shop.example.com");
+    for (const bad of ["chrome://settings", "file:///c:/x", "javascript:1", "", undefined, "nope"]) {
+      expect(hostOf(bad)).toBeUndefined();
+    }
+  });
+
+  it("joins the waiting session, or the only free one, and never guesses", () => {
+    expect(autoTarget([free(9470), free(9471, { wanting: true })])?.port).toBe(9471);
+    expect(autoTarget([free(9470)])?.port).toBe(9470);
+    expect(autoTarget([free(9470), free(9471)])).toBeUndefined();
+    expect(autoTarget([free(9470, { connected: true })])).toBeUndefined();
+    expect(autoTarget([free(9470, { connected: true, wanting: true })])).toBeUndefined();
+    expect(autoTarget([])).toBeUndefined();
+  });
+});

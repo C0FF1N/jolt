@@ -39,6 +39,8 @@ export type Status = {
   /** While waiting: which attempt this is and when the next one fires (epoch ms). */
   attempt?: number;
   nextRetryAt?: number;
+  /** An action the AI wants to take that waits for the user (JOLT_POLICY=ask). */
+  approval?: { id: string; summary: string };
 };
 
 /** popup -> service worker */
@@ -48,7 +50,8 @@ export type Request =
   /** `port` = the user typed a fixed port; `prefer` = which discovered server to try first (not pinned). */
   | { type: "connect"; tabId: number; port?: number; prefer?: number }
   | { type: "disconnect" }
-  | { type: "retry" };
+  | { type: "retry" }
+  | { type: "approve"; id: string; ok: boolean };
 
 /** service worker -> popup (push) */
 export type Push = { type: "status"; status: Status };

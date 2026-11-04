@@ -26,6 +26,11 @@ browser session you are already logged into. Nothing leaves your computer except
 - **Works with several clients at once.** Claude Code and VS Code can run side by side: each gets its own server
   (ports 9470-9480) and the extension finds them all. No ports to type. Sessions are named by project
   (`Claude Code · my-site`), and the one whose AI is waiting for a tab is marked **needs a tab** and pre-selected.
+- **Ask first, optionally.** With `JOLT_POLICY=ask`, risky actions (uploads, and clicks or submits on things like Delete,
+  Pay, Send, Publish) wait for an Approve or Deny in the popup. No answer in a minute means denied, and an old extension
+  that cannot ask means denied.
+- **Auto-connect, per site, opt-in.** Switch on "Auto-connect on this site" and that site joins a free client when it
+  loads. It never guesses: with several free sessions and none waiting for a tab, nothing connects.
 - **Shows what the AI just did.** The popup lists the last few actions of the linked session (never the text it typed).
 - **Heals itself.** Restart a client and Jolt releases the tab (no stuck "debugging" banner), then reconnects on its own,
   typically within about a second. It waits up to 15 minutes and never takes over a server another browser is using. A
@@ -50,12 +55,13 @@ browser session you are already logged into. Nothing leaves your computer except
 | `browser_click` `browser_hover` `browser_type` `browser_select_option` `browser_upload_file` `browser_press_key` `browser_scroll` | Act on the page (also available inside `browser_batch`). |
 | `browser_batch` | Several actions in one call, with a result per action. |
 | `browser_macro` | Save a routine under a name (`save`), run it with new values (`run`), `list`, `delete`. Elements are found by role/text at run time; use `{{var}}` for values such as passwords instead of saving them. |
+| `browser_tabs` | `list`, `open`, `switch`, `close`. Only the tab you connected plus tabs the AI opened itself are visible; it can never see or touch your other tabs, and it cannot close the one you connected. |
 | `browser_extract` | Tables (headers + rows), links or JSON-LD straight from the page; far cheaper than reading a snapshot. |
 | `browser_get_network` | Recent requests (method, URL, type, status, ms). No headers or bodies; token-like query values are masked. |
 | `browser_save_pdf` | Print the page to a PDF in `JOLT_OUTPUT_DIR` (default: temp folder `jolt-output`). |
 | `browser_get_console_logs` `browser_screenshot` `browser_wait` `browser_wait_for` `browser_navigate` `browser_go_back` `browser_go_forward` | Diagnostics, waiting and navigation. |
 
-Settings (environment of the server): `JOLT_POLICY=read-only`, `JOLT_ALLOWED_HOSTS`, `JOLT_UPLOAD_DIRS`,
+Settings (environment of the server): `JOLT_POLICY=read-only` or `ask`, `JOLT_ALLOWED_HOSTS`, `JOLT_UPLOAD_DIRS`,
 `JOLT_TOOLS=core,forms,diagnostics`, `JOLT_OUTPUT_DIR`, `JOLT_MACRO_DIR` (default `~/.jolt`).
 
 ## Install

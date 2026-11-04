@@ -7,6 +7,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 
 import { BrowserMcpError } from "@/errors";
 import { env } from "@repo/config/env";
+import { enforcePolicy, readPolicy } from "@/policy";
 
 import { GetConsoleLogsTool, ScreenshotTool } from "@repo/types/mcp/tool";
 
@@ -48,7 +49,7 @@ export const getNetwork: Tool = {
   schema: {
     name: "browser_get_network",
     description:
-      "List the connected tab's recent network requests (method, URL, type, status, duration), newest last. Use it to find the API a page calls or why something failed. Headers and bodies are not included.",
+      "List the connected tab's recent network requests (method, URL, type, status, duration), newest last. Use it to find the API a page calls or why something failed. Only requests made after Jolt connected are listed. Headers and bodies are not included.",
     inputSchema: zodToJsonSchema(NetworkArgs),
   },
   handle: async (context, params) => {
@@ -125,6 +126,45 @@ export const savePdf: Tool = {
     const file = path.join(dir, safePdfName(name));
     await writeFile(file, Buffer.from(b64, "base64"));
     return { content: [{ type: "text", text: `Saved PDF: ${file}` }] };
+  },
+};
+
+const TabsArgs = z.object({
+  op: z.enum(["list", "open", "switch", "close"]),
+  tabId: z.number().int().optional().describe("switch/close: a tab id from list."),
+  url: z.string().max(2000).optional().describe("open: an http(s) URL."),
+});
+
+type TabRow = { id: number; title: string; url: string; current: boolean };
+const tabsPolicy = readPolicy();
+
+/**
+ * Work across tabs without ever seeing the user's others: only the tab they connected and tabs this
+ * session opened. open/switch/close are state-changing, so read-only mode blocks them and
+ * JOLT_ALLOWED_HOSTS applies to open.
+ */
+export const tabs: Tool = {
+  schema: {
+    name: "browser_tabs",
+    description:
+      "Manage the tabs Jolt may use: list them, open a new one (it becomes the active tab), switch between them, close ones you opened. Refs and snapshots are per tab: take a new snapshot after open/switch.",
+    inputSchema: zodToJsonSchema(TabsArgs),
+  },
+  handle: async (context, params) => {
+    const a = TabsArgs.parse(params ?? {});
+    if (a.op === "open") {
+      if (!a.url) throw new BrowserMcpError("INVALID_ARGUMENT", "open needs a url.", "browser_tabs");
+      enforcePolicy(tabsPolicy, "navigate", a.url);
+    } else if (a.op !== "list") {
+      enforcePolicy(tabsPolicy, `tabs_${a.op}`);
+    }
+    await requireCapability(context, "tabs", "browser_tabs", "tab control");
+    const out = (await context.sendCustom("browser_tabs", a, { timeoutMs: 30_000 })) as TabRow[] | TabRow | { closed: number };
+    if (a.op !== "list") context.lastSnapshot = undefined; // a diff against another tab would mislead
+    context.record?.(`tabs ${a.op}${a.tabId !== undefined ? ` ${a.tabId}` : ""}`);
+    const fmt = (r: TabRow) => `${r.current ? "*" : " "} ${r.id}  ${r.title || "(untitled)"}  ${r.url}`;
+    const text = Array.isArray(out) ? (out.length ? out.map(fmt).join("\n") : "No tabs.") : "closed" in out ? `Closed tab ${out.closed}.` : `Active tab:\n${fmt(out)}`;
+    return { content: [{ type: "text", text }] };
   },
 };
 
