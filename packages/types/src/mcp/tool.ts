@@ -87,6 +87,17 @@ export const SelectOptionTool = z.object({
     )
   })
 });
+export const UploadFileTool = z.object({
+  name: z.literal("browser_upload_file"),
+  description: z.literal(
+    "Upload local files to a page. Target a file input, or the button that opens the file picker (no dialog appears). Paths are absolute paths on the machine running the browser."
+  ),
+  arguments: ElementSchema.extend({
+    paths: z.array(z.string()).min(1).max(20).describe(
+      "Absolute paths of the files to upload. Several are accepted only if the input allows multiple files."
+    )
+  })
+});
 export const ScreenshotTool = z.object({
   name: z.literal("browser_screenshot"),
   description: z.literal("Take a screenshot of the current page"),
@@ -111,6 +122,7 @@ export const MCPTool = z.discriminatedUnion("name", [
   HoverTool,
   TypeTool,
   SelectOptionTool,
+  UploadFileTool,
   // Custom
   ScreenshotTool,
   GetConsoleLogsTool

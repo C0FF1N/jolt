@@ -99,6 +99,21 @@ describe("connecting and error", () => {
   });
 });
 
+describe("clientRows labels", () => {
+  it("names each session by project and flags the one that needs a tab", () => {
+    const rows = clientRows(
+      [
+        { ...server(9470, "claude-code"), label: "shop-site" },
+        { ...server(9471, "claude-code"), label: "browsermcp-turbo", wanting: true },
+      ],
+      base,
+      9471,
+    );
+    expect(rows[0]).toMatchObject({ name: "Claude Code · shop-site", meta: ":9470" });
+    expect(rows[1]).toMatchObject({ name: "Claude Code · browsermcp-turbo", meta: ":9471 · needs a tab" });
+  });
+});
+
 describe("clientRows", () => {
   it("lists servers by port, marking the selection, the live link and busy servers", () => {
     const rows = clientRows(

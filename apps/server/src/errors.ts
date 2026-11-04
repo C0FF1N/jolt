@@ -6,7 +6,8 @@ export type ErrorCode =
   | "BACKPRESSURE"
   | "EXTENSION_ERROR"
   | "INVALID_ARGUMENT"
-  | "UNSUPPORTED";
+  | "UNSUPPORTED"
+  | "BLOCKED";
 
 /** Structured, actionable error. `hint` tells the caller how to recover. */
 export class BrowserMcpError extends Error {

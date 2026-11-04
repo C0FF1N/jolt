@@ -49,6 +49,11 @@
       <p class="empty" id="empty">No server found yet. Start Claude Code or VS Code with Jolt.</p>
     </section>
 
+    <section class="activity" id="activity" hidden aria-label="Recent AI actions">
+      <h3>Recent actions</h3>
+      <ol id="activity-list"></ol>
+    </section>
+
     <aside class="disclosure" aria-label="What connecting does">
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 1 2.5 3v4.2c0 3.3 2.3 6.2 5.5 7.3 3.2-1.1 5.5-4 5.5-7.3V3L8 1Zm-.7 9.3L5 8l.9-.9 1.4 1.4 3-3 .9.9-3.9 3.9Z" fill="currentColor"/></svg>
       <p><strong>Connecting lets your AI client read and control this tab</strong>: page text, screenshots and console, plus clicking and typing. It all stays on this computer. Disconnect any time.</p>
@@ -71,6 +76,10 @@
           <input id="port" type="number" inputmode="numeric" min="1024" max="65535" placeholder="auto">
         </label>
         <p class="note">Leave empty to find servers automatically (ports 9470-9480).</p>
+        <label class="port-row">Pairing code
+          <input id="pairing" type="password" autocomplete="off" spellcheck="false" placeholder="from scripts/pair.mjs">
+        </label>
+        <p class="note">Optional. Once set, only a server that knows the same code can control your tab.</p>
       </details>
     </section>
 

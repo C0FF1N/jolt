@@ -2,6 +2,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { BrowserMcpError } from "@/errors";
+import { pairingMac } from "@/pairing";
 import { ExtensionLink } from "@/transport/link";
 
 let wss: WebSocketServer;
@@ -193,5 +194,38 @@ describe("ExtensionLink", () => {
     await expect(link.send("x", {})).rejects.toMatchObject({
       code: "DISCONNECTED",
     });
+  });
+});
+
+describe("pairing", () => {
+  const secret = "ab".repeat(16);
+
+  it("refuses to send commands until the extension proves the secret, then works", async () => {
+    link.close(new BrowserMcpError("DISCONNECTED", "swap"));
+    await connect();
+    const frames: any[] = [];
+    clientSide.on("message", (d) => frames.push(JSON.parse(d.toString())));
+    link = new ExtensionLink(serverSide, { pairingSecret: secret, defaultTimeoutMs: 500 });
+    await new Promise((r) => setTimeout(r, 50));
+    const challenge = frames.find((f) => f.type === "challenge");
+    expect(challenge).toBeTruthy();
+    await expect(link.send("getUrl", undefined)).rejects.toMatchObject({ code: "NO_CONNECTION" });
+
+    const nonce = "n".repeat(16);
+    clientSide.send(JSON.stringify({ type: "auth", payload: { nonce, mac: pairingMac(secret, "ext", challenge.payload.nonce, nonce) } }));
+    await new Promise((r) => setTimeout(r, 50));
+    const ok = frames.find((f) => f.type === "authOk");
+    expect(ok.payload.mac).toBe(pairingMac(secret, "srv", nonce, challenge.payload.nonce));
+    answer(() => ({ result: "http://x/" }));
+    await expect(link.send("getUrl", undefined)).resolves.toBe("http://x/");
+  });
+
+  it("drops the connection on a wrong proof", async () => {
+    link.close(new BrowserMcpError("DISCONNECTED", "swap"));
+    await connect();
+    link = new ExtensionLink(serverSide, { pairingSecret: secret });
+    clientSide.send(JSON.stringify({ type: "auth", payload: { nonce: "x".repeat(16), mac: "00" } }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(link.isOpen).toBe(false);
   });
 });

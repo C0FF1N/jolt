@@ -2,6 +2,7 @@ import type { WebSocket } from "ws";
 import { z } from "zod";
 
 import { BrowserMcpError } from "@/errors";
+import { macEquals, newNonce, pairingMac } from "@/pairing";
 import { now, trace } from "@/utils/trace";
 
 const ResponseFrame = z.object({
@@ -21,7 +22,14 @@ const HelloFrame = z.object({
   }),
 });
 
+const AuthFrame = z.object({
+  type: z.literal("auth"),
+  payload: z.object({ nonce: z.string().min(8).max(128), mac: z.string().max(128) }),
+});
+
 export type LinkOptions = {
+  /** When set, the extension must prove it knows this secret before any frame is honoured or sent. */
+  pairingSecret?: string;
   maxPending?: number;
   defaultTimeoutMs?: number;
   /** Frames larger than this are dropped (protects the server's memory). */
@@ -53,6 +61,9 @@ export class ExtensionLink {
   private readonly maxFrameBytes: number;
   private readonly onHello: (() => void) | undefined;
   private closed = false;
+  private readonly pairingSecret: string | undefined;
+  private readonly serverNonce = newNonce();
+  private authed: boolean;
   capabilities: ReadonlySet<string> = new Set();
   protocolVersion = 0;
   /** The extension said "bye": the user disconnected on purpose, so waiting for a reconnect is pointless. */
@@ -66,9 +77,12 @@ export class ExtensionLink {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
     this.maxFrameBytes = options.maxFrameBytes ?? 64 * 1024 * 1024;
     this.onHello = options.onHello;
+    this.pairingSecret = options.pairingSecret;
+    this.authed = !this.pairingSecret;
     ws.on("message", this.onMessage);
     ws.on("close", this.onClose);
     ws.on("error", this.onError);
+    if (this.pairingSecret) this.notify("challenge", { nonce: this.serverNonce });
   }
 
   get pendingCount(): number {
@@ -88,6 +102,16 @@ export class ExtensionLink {
     payload: unknown,
     options: { timeoutMs?: number } = {},
   ): Promise<unknown> {
+    if (this.isOpen && !this.authed) {
+      return Promise.reject(
+        new BrowserMcpError(
+          "NO_CONNECTION",
+          "The browser extension has not completed pairing.",
+          type,
+          "Run `node scripts/pair.mjs`, paste the code into the Jolt popup (Advanced), then reconnect.",
+        ),
+      );
+    }
     if (!this.isOpen) {
       return Promise.reject(
         new BrowserMcpError(
@@ -191,6 +215,22 @@ export class ExtensionLink {
     }
     if (frame?.type === "bye") {
       this.saidGoodbye = true;
+      return;
+    }
+    if (!this.authed) {
+      // Until the proof checks out, nothing but the auth frame is honoured.
+      const auth = AuthFrame.safeParse(json);
+      const secret = this.pairingSecret as string;
+      if (
+        auth.success &&
+        macEquals(auth.data.payload.mac, pairingMac(secret, "ext", this.serverNonce, auth.data.payload.nonce))
+      ) {
+        this.authed = true;
+        this.notify("authOk", { mac: pairingMac(secret, "srv", auth.data.payload.nonce, this.serverNonce) });
+      } else {
+        trace("ws.pairing_failed");
+        this.close(new BrowserMcpError("DISCONNECTED", "Pairing failed.", undefined, "Check the pairing code."));
+      }
       return;
     }
     const hello = HelloFrame.safeParse(json);

@@ -2,6 +2,7 @@ import { env } from "@repo/config/env";
 
 import type { Context } from "@/context";
 import type { ToolResult } from "@/tools/tool";
+import { diffSnapshots } from "@/utils/snapshot-diff";
 import { boundText, defaultMaxSnapshotChars } from "@/utils/bound";
 
 export type SnapshotOptions = {
@@ -10,6 +11,8 @@ export type SnapshotOptions = {
   maxChars?: number;
   /** Continue a previously truncated snapshot from this character offset. */
   offset?: number;
+  /** "interactive" needs an extension that advertises `snapshotMode`; others return the full tree. */
+  mode?: "full" | "interactive";
 };
 
 type Bundle = { url: string; title: string; snapshot: string };
@@ -19,9 +22,9 @@ type Bundle = { url: string; title: string; snapshot: string };
  * `snapshotBundle` this is one round trip; otherwise the three independent
  * reads are issued concurrently instead of one after another.
  */
-async function readPage(context: Context): Promise<Bundle> {
+async function readPage(context: Context, mode?: SnapshotOptions["mode"]): Promise<Bundle> {
   if ((await context.requireLink()).has("snapshotBundle")) {
-    return (await context.sendCustom("browser_snapshot_bundle", {})) as Bundle;
+    return (await context.sendCustom("browser_snapshot_bundle", { mode })) as Bundle;
   }
   if (env("SEQUENTIAL_SNAPSHOT") === "1") {
     // Safety valve: upstream behaviour, one read after another.
@@ -44,7 +47,8 @@ export async function captureAriaSnapshot(
 ): Promise<ToolResult> {
   const opts: SnapshotOptions =
     typeof options === "string" ? { status: options } : options;
-  const { url, title, snapshot } = await readPage(context);
+  const { url, title, snapshot } = await readPage(context, opts.mode);
+  context.lastSnapshot = { mode: opts.mode ?? "full", text: snapshot };
   const bounded = boundText(snapshot, {
     maxChars: opts.maxChars ?? defaultMaxSnapshotChars(),
     offset: opts.offset,
@@ -79,4 +83,18 @@ export async function capturePageSummary(
     context.sendSocketMessage("getTitle", undefined),
   ]);
   return { url, title };
+}
+
+/** Only what changed since the last snapshot of the same mode; falls back to a full snapshot when there is none. */
+export async function captureSnapshotDiff(context: Context, mode?: SnapshotOptions["mode"]): Promise<ToolResult> {
+  const prev = context.lastSnapshot;
+  const { url, title, snapshot } = await readPage(context, mode);
+  context.lastSnapshot = { mode: mode ?? "full", text: snapshot };
+  if (!prev || prev.mode !== (mode ?? "full")) {
+    return captureAriaSnapshot(context, { mode, status: "No earlier snapshot to compare with: full snapshot." });
+  }
+  const d = diffSnapshots(prev.text, snapshot);
+  return { content: [{ type: "text", text: `- Page URL: ${url}
+- Page Title: ${title}
+${d.text}` }] };
 }

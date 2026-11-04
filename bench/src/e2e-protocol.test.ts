@@ -153,8 +153,11 @@ describe.skipIf(!built)("server <-> extension protocol (fake page)", () => {
     expect(text(r)).toContain('textbox "Email"');
     expect(text(r)).toContain("Page URL: http://fixture/login");
     r = await call("browser_type", { element: "Email", ref: "e1", text: "a@b.c", submit: false });
-    expect(text(r)).toContain('Typed "a@b.c"');
+    expect(text(r)).toContain('Typed 5 characters');
+    expect(text(r)).not.toContain('a@b.c"');
     r = await call("browser_click", { element: "Submit", ref: "e2" });
+    expect(text(r)).toContain('Clicked "Submit"'); // post-click snapshots are interactive-only, so static text isn't in it
+    r = await call("browser_snapshot", { mode: "full" });
     expect(text(r)).toContain("Welcome a@b.c");
     ext.ws.close();
   });

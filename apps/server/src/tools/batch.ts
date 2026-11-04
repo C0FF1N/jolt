@@ -19,7 +19,7 @@ const BatchArgs = z.object({
     .min(1)
     .max(MAX_BATCH_ACTIONS)
     .describe(
-      `1-${MAX_BATCH_ACTIONS} actions run strictly in order. Each: {action: navigate|go_back|go_forward|click|hover|type|select_option|press_key|wait|wait_for, ...args}. click/hover/type/select_option need element+ref from a prior snapshot.`,
+      `1-${MAX_BATCH_ACTIONS} actions run strictly in order. Each: {action: navigate|go_back|go_forward|click|hover|type|select_option|upload_file|press_key|scroll|wait|wait_for, ...args}. click/hover/type/select_option/upload_file need element+ref from a prior snapshot. scroll takes direction (up/down/left/right) and optional pixels, or a ref to scroll into view.`,
     ),
   onError: z
     .enum(["stop", "continue"])

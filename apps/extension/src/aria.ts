@@ -18,6 +18,8 @@ export type SnapshotLimits = {
   maxNodes: number;
   maxDepth: number;
   maxTextLength: number;
+  /** Keep only controls, headings and dialogs (drops static text and structure). */
+  interactiveOnly?: boolean;
 };
 
 export const DEFAULT_LIMITS: SnapshotLimits = {
@@ -30,6 +32,8 @@ export type SnapshotResult = {
   yaml: string;
   /** ref ("e12") -> backendDOMNodeId, valid until the next snapshot. */
   refs: Map<string, number>;
+  /** ref -> role + accessible name, used to re-find an element after the page re-rendered it. */
+  meta: Map<string, { role: string; name: string }>;
   emittedNodes: number;
   truncated: null | { reason: "maxNodes" | "maxDepth"; limit: number };
 };
@@ -43,6 +47,13 @@ const TRANSPARENT = new Set([
   "LineBreak",
   "Section",
   "GenericContainer",
+]);
+
+/** Roles kept in the compact "interactive" snapshot; everything else is flattened away. */
+const INTERACTIVE = new Set([
+  "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio", "switch",
+  "slider", "spinbutton", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option",
+  "treeitem", "listbox", "heading", "dialog", "alertdialog",
 ]);
 
 const FLAG_PROPS = ["checked", "disabled", "expanded", "selected", "pressed", "required"] as const;
@@ -67,10 +78,11 @@ export function buildSnapshot(
   nodes: AXNode[],
   limits: Partial<SnapshotLimits> = {},
 ): SnapshotResult {
-  const lim = { ...DEFAULT_LIMITS, ...limits };
+  const lim: SnapshotLimits = { ...DEFAULT_LIMITS, ...limits };
   const byId = new Map(nodes.map((n) => [n.nodeId, n]));
   const root = nodes.find((n) => !n.parentId) ?? nodes[0];
   const refs = new Map<string, number>();
+  const meta = new Map<string, { role: string; name: string }>();
   const lines: string[] = [];
   let emitted = 0;
   let truncated: SnapshotResult["truncated"] = null;
@@ -82,7 +94,8 @@ export function buildSnapshot(
     const role = str(node.role);
     const kids = node.childIds ?? [];
 
-    if (node.ignored || !role || TRANSPARENT.has(role)) {
+    const flatten = lim.interactiveOnly && role !== "RootWebArea" && !INTERACTIVE.has(role);
+    if (node.ignored || !role || TRANSPARENT.has(role) || flatten) {
       for (const k of kids) walk(k, indent, depth, parentName);
       return;
     }
@@ -123,6 +136,7 @@ export function buildSnapshot(
     if (node.backendDOMNodeId !== undefined) {
       const ref = `e${refs.size + 1}`;
       refs.set(ref, node.backendDOMNodeId);
+      meta.set(ref, { role, name });
       head += ` [ref=${ref}]`;
     }
     emitted++;
@@ -138,5 +152,5 @@ export function buildSnapshot(
     const t: NonNullable<SnapshotResult["truncated"]> = truncated;
     lines.push(`- [snapshot truncated: reached ${t.reason}=${t.limit}]`);
   }
-  return { yaml: lines.join("\n"), refs, emittedNodes: emitted, truncated };
+  return { yaml: lines.join("\n"), refs, meta, emittedNodes: emitted, truncated };
 }

@@ -1,3 +1,5 @@
+import { basename } from "node:path";
+
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
   CallToolRequestSchema,
@@ -11,6 +13,7 @@ import { BrowserMcpError } from "@/errors";
 import type { Resource } from "@/resources/resource";
 import type { Tool, ToolResult } from "@/tools/tool";
 import { now, trace, withTrace } from "@/utils/trace";
+import { loadPairingSecret } from "@/pairing";
 import { createWebSocketServer } from "@/ws";
 
 const PROTOCOL_VERSION = 2;
@@ -51,8 +54,12 @@ export async function createServerWithTools(options: Options): Promise<Server> {
 
   /** Who we are, for the extension popup ("Connected to Claude Code · :9470"); also served at /info. */
   let port = 0;
+  /** Project folder this session runs in: the only thing that tells several identical clients apart. */
+  const label = basename(process.cwd()).slice(0, 48);
   const startedAt = Date.now();
+  const pairingSecret = loadPairingSecret();
   const info = () => ({
+    pairing: pairingSecret !== undefined,
     name,
     version,
     protocolVersion: PROTOCOL_VERSION,
@@ -61,11 +68,15 @@ export async function createServerWithTools(options: Options): Promise<Server> {
     startedAt,
     client: server.getClientVersion()?.name ?? null,
     connected: context.hasWs(),
+    label,
+    wanting: context.wantsTab,
+    recent: context.activity,
   });
 
   const bridge = await createWebSocketServer(undefined, { info });
   const { wss } = bridge;
   port = bridge.port;
+  context.identity = `${label} :${port}`;
   console.error(`[${name}] ready for the browser extension on ws://127.0.0.1:${port}`);
   wss.on("error", (error) => {
     console.error(`WebSocket server error: ${error.message}`);
@@ -75,6 +86,7 @@ export async function createServerWithTools(options: Options): Promise<Server> {
     websocket.on("error", () => undefined); // per-socket errors are handled by ExtensionLink
     // A new connection replaces (and rejects pending work on) the old one.
     context.attach(websocket, {
+      pairingSecret,
       onHello: () => context.notifyExtension("welcome", info()),
     });
   });

@@ -1,5 +1,5 @@
 import { cursorExpression } from "./cursor";
-import { CAPABILITIES, type Cdp, type ConsoleEntry, createHandlers } from "./handlers";
+import { CAPABILITIES, type Cdp, type ConsoleEntry, type NetEntry, createHandlers, sanitizeUrl } from "./handlers";
 import {
   ARMED_MAX_MS,
   DEFAULT_PORT,
@@ -11,6 +11,7 @@ import {
   isValidPort,
   pickServer,
 } from "./policy";
+import { isPairingCode, pairWith } from "./pairing";
 import { isListening, parseServerInfo, probePort, scanPorts } from "./probe";
 import type { ConnState, Push, Request, ServerInfo, Status } from "./types";
 
@@ -81,6 +82,9 @@ let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
 let pongTimer: ReturnType<typeof setTimeout> | undefined;
 const consoleBuf: ConsoleEntry[] = [];
+const MAX_NETWORK = 300;
+const netBuf: (NetEntry & { id: string; t0: number })[] = [];
+const netById = new Map<string, (typeof netBuf)[number]>();
 const waiters = new Map<string, Set<(params: unknown) => void>>();
 
 /** connect / disconnect / resume / retry must never interleave. */
@@ -174,7 +178,41 @@ const cdp: Cdp = {
   },
 };
 
-const newHandlers = () => createHandlers({ cdp, consoleLog: () => [...consoleBuf], showCursor: () => cursorOn });
+function clearNetwork() {
+  netBuf.length = 0;
+  netById.clear();
+}
+
+/** Track requests from Network.* events; only the fields a debugging agent needs, URLs sanitised. */
+function onNetworkEvent(method: string, p: any) {
+  if (method === "Network.requestWillBeSent") {
+    const entry = {
+      id: String(p.requestId),
+      t0: Number(p.timestamp) || 0,
+      method: String(p.request?.method ?? "GET"),
+      url: sanitizeUrl(String(p.request?.url ?? "")),
+      type: String(p.type ?? "Other"),
+      timestamp: Date.now(),
+    };
+    netBuf.push(entry);
+    netById.set(entry.id, entry);
+    while (netBuf.length > MAX_NETWORK) netById.delete(netBuf.shift()!.id);
+    return;
+  }
+  const e = netById.get(String(p.requestId));
+  if (!e) return;
+  if (method === "Network.responseReceived") e.status = Number(p.response?.status) || undefined;
+  else if (method === "Network.loadingFinished") e.ms = Math.max(0, Math.round((Number(p.timestamp) - e.t0) * 1000));
+  else if (method === "Network.loadingFailed") e.failed = String(p.errorText ?? "failed").slice(0, 100);
+}
+
+const newHandlers = () =>
+  createHandlers({
+    cdp,
+    consoleLog: () => [...consoleBuf],
+    networkLog: () => netBuf.map(({ id: _id, t0: _t0, ...rest }) => rest),
+    showCursor: () => cursorOn,
+  });
 // Recreated on every connect so element refs never carry over between tabs/sessions.
 let handlers = newHandlers();
 
@@ -182,7 +220,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId !== tabId) return;
   for (const fn of [...(waiters.get(method) ?? [])]) fn(params);
   const p = params as any;
-  if (method === "Runtime.consoleAPICalled") {
+  if (method.startsWith("Network.")) onNetworkEvent(method, p);
+  else if (method === "Runtime.consoleAPICalled") {
     const text = (p.args ?? []).map((a: any) => a.value ?? a.description ?? "").join(" ");
     pushConsole({ type: p.type, text: String(text).slice(0, 2000), timestamp: Date.now() });
   } else if (method === "Runtime.exceptionThrown") {
@@ -239,10 +278,11 @@ async function prepareTab(target: number): Promise<void> {
     if (!(await weHold(target))) {
       await chrome.debugger.attach({ tabId: target }, "1.3");
       consoleBuf.length = 0; // enabling domains replays old console output
+      clearNetwork();
     }
     attachedByUs = true;
     await Promise.all(
-      ["Page", "Runtime", "DOM", "Accessibility", "Log"].map((d) =>
+      ["Page", "Runtime", "DOM", "Accessibility", "Log", "Network"].map((d) =>
         chrome.debugger.sendCommand({ tabId: target }, `${d}.enable`),
       ),
     );
@@ -342,6 +382,9 @@ function startKeepalive(socket: WebSocket) {
   keepaliveTimer = setInterval(() => ping(socket), KEEPALIVE_MS);
 }
 
+/** Secret from `scripts/pair.mjs`; when set, every server must prove it knows it. */
+let pairingCode: string | undefined;
+
 function openSocket(port: number): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}`);
@@ -423,6 +466,19 @@ async function attemptConnect(takeover = false): Promise<void> {
     // seconds, so the socket is only opened once we know a server is there (see probe.ts).
     const { port, info } = await findServer(takeover);
     const socket = await openSocket(port);
+    // Start the handshake synchronously so the server's challenge cannot beat the listener.
+    const paired = pairingCode ? pairWith(socket, pairingCode) : undefined;
+    paired?.catch(() => undefined);
+    if (!paired && info?.pairing) {
+      socket.close();
+      throw new Error("This Jolt server requires a pairing code. Run `node scripts/pair.mjs` and paste it in the popup (Advanced).");
+    }
+    try {
+      await paired;
+    } catch (e) {
+      socket.close();
+      throw e;
+    }
     serverInfo = info; // refreshed by the server's welcome frame once hello is sent
     linkedClient = info?.client ?? linkedClient;
     ws = socket;
@@ -609,6 +665,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.pairingCode) {
+    pairingCode = isPairingCode(changes.pairingCode.newValue) ? changes.pairingCode.newValue : undefined;
+  }
   if (area !== "local" || !changes.showCursor) return;
   cursorOn = changes.showCursor.newValue !== false;
   if (!cursorOn && attachedByUs) {
@@ -618,8 +677,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Registered before the initial resume so a popup status query is answered after it settles.
 const ready = serial(async () => {
-  const saved = (await chrome.storage.local.get(["showCursor", "lastPort"])) as { showCursor?: boolean; lastPort?: number };
+  const saved = (await chrome.storage.local.get(["showCursor", "lastPort", "pairingCode"])) as {
+    showCursor?: boolean;
+    lastPort?: number;
+    pairingCode?: string;
+  };
   cursorOn = saved.showCursor !== false;
+  pairingCode = isPairingCode(saved.pairingCode) ? saved.pairingCode : undefined;
   lastPort = isValidPort(saved.lastPort) ? saved.lastPort : undefined;
   await resumeNow();
   publish();

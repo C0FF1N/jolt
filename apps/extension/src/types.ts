@@ -12,6 +12,14 @@ export type ServerInfo = {
   client: string | null;
   /** True when some extension already holds this server's single browser link. */
   connected: boolean;
+  /** True when the server requires the pairing code before it accepts commands. */
+  pairing?: boolean;
+  /** Project folder the session runs in, to tell identical clients apart. */
+  label?: string;
+  /** True when an AI call is waiting for a tab and none is linked. */
+  wanting?: boolean;
+  /** What the AI did last (newest last), for the popup's activity list. */
+  recent?: string[];
 };
 
 export type ConnState = "idle" | "connecting" | "connected" | "waiting" | "error";

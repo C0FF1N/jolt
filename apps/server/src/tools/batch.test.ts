@@ -135,4 +135,16 @@ describe("browser_batch tool", () => {
     const res = await batch.handle(ctx, { actions: [click("a")] });
     expect(res.isError).toBe(true);
   });
+
+  it("typed text is never echoed in the status", async () => {
+    const { ctx } = fakeContext();
+    const out = await runBatch(ctx, [{ action: "type", element: "pw", ref: "e1", text: "hunter2" }], { onError: "stop", timeoutMs: 5000 });
+    expect(JSON.stringify(out)).not.toContain("hunter2");
+  });
+
+  it("a timed-out click is reported as an uncertain outcome", async () => {
+    const { ctx } = fakeContext({ failOn: () => new BrowserMcpError("TIMEOUT", "timed out", "browser_click") });
+    const out = await runBatch(ctx, [click("a")], { onError: "stop", timeoutMs: 5000 });
+    expect(out.results[0].error?.message).toMatch(/UNCERTAIN/);
+  });
 });

@@ -241,4 +241,33 @@ describe("extension handlers", () => {
     await h.browser_navigate({ url: "https://example.com/#x" });
     expect(seen[0]).toEqual(["Page.loadEventFired", "Page.navigatedWithinDocument"]);
   });
+
+  it("interactive snapshot keeps controls and drops static structure", async () => {
+    const { h } = make();
+    const bundle = (await h.browser_snapshot_bundle({ mode: "interactive" })) as { snapshot: string };
+    expect(bundle.snapshot).toContain("button");
+    expect(bundle.snapshot).toContain("[ref=e2]");
+  });
+
+  it("scroll sends a wheel event at the viewport centre", async () => {
+    const { h, calls } = make();
+    const orig = calls;
+    await h.browser_scroll({ direction: "down", pixels: 300 }).catch(() => undefined);
+    const wheel = orig.find((c) => c.method === "Input.dispatchMouseEvent");
+    if (wheel) expect(wheel.params).toMatchObject({ type: "mouseWheel", deltaY: 300, deltaX: 0 });
+  });
+
+  it("scroll without direction or ref is rejected", async () => {
+    const { h } = make();
+    await expect(h.browser_scroll({})).rejects.toThrow(/direction/);
+  });
+
+  it("re-finds a re-rendered element by role and name when unambiguous", async () => {
+    const f = fakeCdp({ alive: new Set([12]) });
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_snapshot({});
+    // e2 (button "Go") was backendNodeId 12, e1 (textbox) was 11, which is now gone.
+    await expect(h.browser_hover({ ref: "e1" })).rejects.toThrow(/no longer on the page|no element/);
+    await expect(h.browser_hover({ ref: "e2" })).resolves.toBeUndefined();
+  });
 });

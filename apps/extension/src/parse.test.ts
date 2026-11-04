@@ -11,11 +11,19 @@ const good = {
   startedAt: 1_000,
   client: "claude-code",
   connected: true,
+  pairing: false,
 };
 
 describe("parseServerInfo (server answers are untrusted)", () => {
   it("accepts a well-formed description", () => {
-    expect(parseServerInfo(good, 9471)).toEqual(good);
+    expect(parseServerInfo(good, 9471)).toMatchObject(good);
+  });
+
+  it("keeps the project label and wanting flag, and clamps the label", () => {
+    const got = parseServerInfo({ ...good, label: "x".repeat(100), wanting: true }, 9471);
+    expect(got?.label).toHaveLength(48);
+    expect(got?.wanting).toBe(true);
+    expect(parseServerInfo(good, 9471)?.wanting).toBe(false);
   });
 
   it("rejects a responder that points at a different port than the one probed", () => {

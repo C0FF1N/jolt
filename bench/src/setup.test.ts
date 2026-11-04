@@ -2,7 +2,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 // @ts-expect-error plain .mjs script, no type declarations
-import { launchSpec, mergeVsCodeConfig, vscodeUserConfigPath } from "../../scripts/setup.mjs";
+import { launchSpec, mergeAllowRule, mergeVsCodeConfig, vscodeUserConfigPath } from "../../scripts/setup.mjs";
 
 const entry = { type: "stdio", command: "node", args: ["/srv/jolt-server.mjs"] };
 
@@ -58,5 +58,18 @@ describe("setup: VS Code mcp.json merge", () => {
     expect(vscodeUserConfigPath("darwin", {}, "/Users/a")).toBe(path.join("/Users/a", "Library", "Application Support", "Code", "User", "mcp.json"));
     expect(vscodeUserConfigPath("linux", {}, "/home/a")).toBe(path.join("/home/a", ".config", "Code", "User", "mcp.json"));
     expect(vscodeUserConfigPath("linux", { XDG_CONFIG_HOME: "/x" }, "/home/a")).toBe(path.join("/x", "Code", "User", "mcp.json"));
+  });
+});
+
+describe("setup: permission rule", () => {
+  it("adds the rule once and keeps everything else", () => {
+    const first = mergeAllowRule('{"env":{"A":"1"},"permissions":{"allow":["Bash(ls)"]}}', "mcp__jolt");
+    expect(JSON.parse(first.text)).toEqual({ env: { A: "1" }, permissions: { allow: ["Bash(ls)", "mcp__jolt"] } });
+    expect(mergeAllowRule(first.text, "mcp__jolt").action).toBe("exists");
+  });
+
+  it("creates the file from nothing and refuses unparsable JSON", () => {
+    expect(JSON.parse(mergeAllowRule(undefined, "mcp__jolt").text)).toEqual({ permissions: { allow: ["mcp__jolt"] } });
+    expect(mergeAllowRule("{ // comment", "mcp__jolt").action).toBe("unparsable");
   });
 });

@@ -2,7 +2,11 @@ import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 
 import type { Context } from "@/context";
+import { env } from "@repo/config/env";
 import { captureAriaSnapshot } from "@/utils/aria-snapshot";
+
+/** Snapshots returned after an action list controls only (far fewer tokens). JOLT_SNAPSHOT=full restores the whole tree. */
+const POST_ACTION_MODE = env("SNAPSHOT") === "full" ? "full" : "interactive";
 
 import { type Action, perform } from "./actions";
 import type { Tool, ToolResult } from "./tool";
@@ -51,7 +55,7 @@ export function defineActionTool(
       if (!wantSnapshot) {
         return { content: [{ type: "text", text: status }] };
       }
-      const snap = await captureAriaSnapshot(context);
+      const snap = await captureAriaSnapshot(context, { mode: POST_ACTION_MODE });
       return mode === "snapshot-only"
         ? snap
         : { content: [{ type: "text", text: status }, ...snap.content] };

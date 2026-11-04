@@ -3,6 +3,32 @@
 All notable changes to Jolt are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com) and the
 project uses [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- **Sessions are told apart.** The server reports its project folder; the popup names entries `Claude Code · project`,
+  marks the session whose AI is waiting for a tab ("needs a tab") and pre-selects it. The NO_CONNECTION error names the
+  entry to pick.
+- **Recent actions** list in the popup (last 8 actions of the linked session; typed text is never included).
+- `browser_get_network` (request log, no bodies, token-like query values masked), `browser_extract` (tables, links,
+  JSON-LD), `browser_save_pdf` (written to `JOLT_OUTPUT_DIR`), `browser_macro` (save/run/list/delete named routines with
+  `{{vars}}`, elements located by role/text at run time), and `browser_snapshot` `diff: true`.
+- `scripts/setup.mjs` allow-lists `mcp__jolt` in Claude Code settings so every tool stops prompting (`--no-allow` to skip).
+- **Pairing** (opt-in): `node scripts/pair.mjs` creates a shared secret; paste it in the popup (Advanced). Server and
+  extension then prove they know it (mutual HMAC) before any command flows. Without it nothing changes.
+- `browser_scroll` (page, element, or into view; also in `browser_batch`), `browser_find` (role/text lookup returning
+  only matches), and `browser_snapshot` `mode: "interactive"` (controls only, far smaller).
+- Policy via environment: `JOLT_POLICY=read-only`, `JOLT_ALLOWED_HOSTS=a.com,b.org` (navigation only), and
+  `JOLT_TOOLS=core,forms,diagnostics` to expose fewer tool schemas.
+- Stale refs are re-found by role + name when exactly one element matches; otherwise the error asks for a new snapshot.
+- `scripts/setup.mjs --cline` / `--roo` merge into those clients' MCP settings (with a timestamped backup).
+
+### Changed
+
+- `browser_type` no longer echoes the typed text (reports the length only).
+- A timeout on a state-changing action is reported as an UNCERTAIN outcome with a verify-before-retry hint.
+
 ## [1.0.0] - 2026-10-19
 
 First public release, under the name **Jolt** (previously developed as "Browser MCP Turbo").

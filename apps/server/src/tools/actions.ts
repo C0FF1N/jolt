@@ -1,7 +1,10 @@
+import { stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 
 import { BrowserMcpError } from "@/errors";
 import type { Context } from "@/context";
+import { enforcePolicy, readPolicy, uploadPathAllowed } from "@/policy";
 
 const element = z.object({
   element: z.string().describe(
@@ -30,7 +33,18 @@ export const ActionSchema = z.discriminatedUnion("action", [
     action: z.literal("select_option"),
     values: z.array(z.string()),
   }),
+  element.extend({
+    action: z.literal("upload_file"),
+    paths: z.array(z.string()).min(1).max(20),
+  }),
   z.object({ action: z.literal("press_key"), key: z.string() }),
+  z.object({
+    action: z.literal("scroll"),
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    pixels: z.number().int().min(1).max(20_000).optional(),
+    element: z.string().optional(),
+    ref: z.string().optional(),
+  }),
   z.object({ action: z.literal("wait"), time: z.number().min(0).max(300) }),
   z.object({
     action: z.literal("wait_for"),
@@ -46,8 +60,60 @@ const WAIT_FOR_DEFAULT_MS = 10_000;
 /** Slack added on top of an operation's own duration for transport latency. */
 const TRANSPORT_SLACK_MS = 10_000;
 
-/** Executes one primitive and returns a short human-readable status line. */
+const policy = readPolicy();
+
+const STATE_CHANGING = new Set<Action["action"]>([
+  "navigate", "go_back", "go_forward", "click", "type", "select_option", "upload_file", "press_key",
+]);
+
+/** Fails fast (before touching the browser) unless every path is an allowed, existing, absolute file. */
+async function checkUploadPaths(paths: string[]): Promise<void> {
+  const bad = (message: string, hint: string) =>
+    new BrowserMcpError("INVALID_ARGUMENT", message, "upload_file", hint);
+  for (const p of paths) {
+    if (!isAbsolute(p)) throw bad(`"${p}" is not an absolute path.`, "Use full paths such as C:\\files\\cv.pdf or /home/me/cv.pdf.");
+    if (!uploadPathAllowed(p, policy.uploadDirs)) {
+      throw new BrowserMcpError(
+        "BLOCKED",
+        `Uploading "${p}" is blocked: it is outside JOLT_UPLOAD_DIRS.`,
+        "upload_file",
+        `Allowed folders: ${policy.uploadDirs.join(", ")}.`,
+      );
+    }
+    const info = await stat(p).catch(() => undefined);
+    if (!info?.isFile()) throw bad(`"${p}" does not exist or is not a file.`, "Check the path and try again.");
+  }
+}
+
+/**
+ * Executes one primitive and returns a short human-readable status line.
+ * A timeout on a state-changing action means the outcome is unknown (the page may still have
+ * acted), so the error says so instead of inviting a blind retry of e.g. a submit.
+ */
 export async function perform(
+  context: Context,
+  a: Action,
+  opts: { deadlineMs?: number } = {},
+): Promise<string> {
+  enforcePolicy(policy, a.action, a.action === "navigate" ? a.url : undefined);
+  try {
+    const done = await performRaw(context, a, opts);
+    context.record?.(done); // optional: test doubles of Context have no activity log
+    return done;
+  } catch (e) {
+    if (e instanceof BrowserMcpError && e.code === "TIMEOUT" && STATE_CHANGING.has(a.action)) {
+      throw new BrowserMcpError(
+        "TIMEOUT",
+        `${e.message} The outcome of this ${a.action} is UNCERTAIN: it may still have taken effect.`,
+        e.operation,
+        "Take a snapshot and verify the page state before retrying; do not repeat submit/publish/delete-style actions blindly.",
+      );
+    }
+    throw e;
+  }
+}
+
+async function performRaw(
   context: Context,
   a: Action,
   opts: { deadlineMs?: number } = {},
@@ -76,7 +142,8 @@ export async function perform(
         { element: a.element, ref: a.ref, text: a.text, submit: a.submit ?? false },
         { timeoutMs: cap(30_000) },
       );
-      return `Typed "${a.text}" into "${a.element}"`;
+      // Never echo the typed text: it may be a secret and would be repeated in the model context.
+      return `Typed ${a.text.length} characters into "${a.element}"`;
     case "select_option":
       await context.sendSocketMessage(
         "browser_select_option",
@@ -84,9 +151,50 @@ export async function perform(
         { timeoutMs: cap(30_000) },
       );
       return `Selected option in "${a.element}"`;
+    case "upload_file":
+      await checkUploadPaths(a.paths);
+      if (!(await context.requireLink()).has("upload")) {
+        throw new BrowserMcpError(
+          "UNSUPPORTED",
+          "The connected extension does not support file uploads.",
+          "upload_file",
+          "Update the Jolt extension.",
+        );
+      }
+      await context.sendCustom(
+        "browser_upload_file",
+        { element: a.element, ref: a.ref, paths: a.paths },
+        { timeoutMs: cap(30_000) },
+      );
+      return `Uploaded ${a.paths.length} file(s) to "${a.element}"`;
     case "press_key":
       await context.sendSocketMessage("browser_press_key", { key: a.key }, { timeoutMs: cap(30_000) });
       return `Pressed key ${a.key}`;
+    case "scroll": {
+      if (!a.direction && !a.ref) {
+        throw new BrowserMcpError(
+          "INVALID_ARGUMENT",
+          "scroll needs a `direction` (up/down/left/right) or an element `ref` to scroll into view.",
+          "scroll",
+        );
+      }
+      if (!(await context.requireLink()).has("scroll")) {
+        throw new BrowserMcpError(
+          "UNSUPPORTED",
+          "The connected extension does not support scrolling.",
+          "scroll",
+          "Use browser_press_key with PageDown/PageUp, or update the Jolt extension.",
+        );
+      }
+      await context.sendCustom(
+        "browser_scroll",
+        { ref: a.ref, direction: a.direction, pixels: a.pixels },
+        { timeoutMs: cap(30_000) },
+      );
+      return a.direction
+        ? `Scrolled ${a.direction}${a.element ? ` in "${a.element}"` : ""}`
+        : `Scrolled "${a.element ?? a.ref}" into view`;
+    }
     case "wait":
       if (!(a.time >= 0 && a.time <= 300)) {
         throw new BrowserMcpError(

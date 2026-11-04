@@ -45,8 +45,8 @@ The older `BROWSERMCP_*` names still work.
 ## Tools
 
 `browser_navigate`, `browser_go_back`, `browser_go_forward`, `browser_snapshot`, `browser_click`, `browser_hover`,
-`browser_type`, `browser_select_option`, `browser_press_key`, `browser_wait`, `browser_wait_for`,
-`browser_get_console_logs`, `browser_screenshot`, and `browser_batch` (several actions in one call).
+`browser_type`, `browser_select_option`, `browser_upload_file`, `browser_press_key`, `browser_wait`, `browser_wait_for`,
+`browser_get_console_logs`, `browser_get_network` (recent requests, no bodies), `browser_extract` (tables, links, JSON-LD), `browser_save_pdf` (written to JOLT_OUTPUT_DIR), `browser_screenshot`, and `browser_batch` (several actions in one call).
 
 ## More
 

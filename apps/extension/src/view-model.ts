@@ -130,10 +130,11 @@ export function clientRows(servers: ServerInfo[], status: Status, selectedPort: 
     .map((s) => {
       const current = status.state === "connected" && status.port === s.port;
       const takenElsewhere = s.connected && !current;
+      const meta = takenElsewhere ? "has a tab" : s.wanting ? "needs a tab" : "";
       return {
         port: s.port,
-        name: friendlyClientName(s.client),
-        meta: takenElsewhere ? `:${s.port} · has a tab` : `:${s.port}`,
+        name: s.label ? `${friendlyClientName(s.client)} · ${s.label}` : friendlyClientName(s.client),
+        meta: meta ? `:${s.port} · ${meta}` : `:${s.port}`,
         selected: s.port === selectedPort,
         current,
       };

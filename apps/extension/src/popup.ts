@@ -23,7 +23,10 @@ const el = {
   hint: $("hint"),
   cursor: $<HTMLInputElement>("cursor"),
   port: $<HTMLInputElement>("port"),
+  pairing: $<HTMLInputElement>("pairing"),
   ver: $("ver"),
+  activity: $("activity"),
+  activityList: $("activity-list"),
 };
 
 let status: Status = { state: "idle", port: DEFAULT_PORT, pinned: false };
@@ -41,7 +44,9 @@ const ask = <T>(msg: Request) => chrome.runtime.sendMessage(msg) as Promise<T>;
 
 function ensureSelection() {
   if (userPicked && servers.some((s) => s.port === selectedPort)) return;
-  const prefer = status.state === "connected" ? status.port : lastPort;
+  // A session whose AI is waiting for a tab beats "last used": that is the one the user means.
+  const wanting = status.state === "connected" ? undefined : servers.find((s) => s.wanting);
+  const prefer = status.state === "connected" ? status.port : (wanting?.port ?? lastPort);
   selectedPort = pickServer(servers, prefer)?.port;
 }
 
@@ -137,6 +142,21 @@ function render() {
   el.hint.hidden = !view.hint;
   el.hint.textContent = view.hint ?? "";
   renderTab();
+  renderActivity();
+}
+
+/** The linked server's last few actions, newest first. Text only (textContent), never HTML. */
+function renderActivity() {
+  const linked = status.state === "connected" ? servers.find((s) => s.port === status.port) : undefined;
+  const items = linked?.recent ?? [];
+  el.activity.hidden = items.length === 0;
+  el.activityList.replaceChildren(
+    ...[...items].reverse().map((t) => {
+      const li = document.createElement("li");
+      li.textContent = t;
+      return li;
+    }),
+  );
 }
 
 async function refreshTabs() {
@@ -193,6 +213,10 @@ async function run(action: string) {
 el.primary.addEventListener("click", () => void run(el.primary.dataset.action ?? ""));
 el.retry.addEventListener("click", () => void run(el.retry.dataset.action ?? ""));
 el.cursor.addEventListener("change", () => void chrome.storage.local.set({ showCursor: el.cursor.checked }));
+el.pairing.addEventListener("change", () => {
+  const v = el.pairing.value.trim().toLowerCase();
+  void chrome.storage.local.set({ pairingCode: /^[0-9a-f]{32,}$/.test(v) ? v : null });
+});
 el.port.addEventListener("change", () => {
   const v = el.port.value.trim();
   void chrome.storage.local.set({ fixedPort: v === "" ? null : Number(v) });
@@ -206,12 +230,14 @@ chrome.runtime.onMessage.addListener((m: Push) => {
 
 void (async () => {
   el.ver.textContent = `v${chrome.runtime.getManifest().version}`;
-  const saved = (await chrome.storage.local.get(["showCursor", "fixedPort", "lastPort"])) as {
+  const saved = (await chrome.storage.local.get(["showCursor", "fixedPort", "lastPort", "pairingCode"])) as {
+    pairingCode?: string | null;
     showCursor?: boolean;
     fixedPort?: number | null;
     lastPort?: number;
   };
   el.cursor.checked = saved.showCursor !== false;
+  if (saved.pairingCode) el.pairing.value = saved.pairingCode;
   if (isValidPort(saved.fixedPort)) {
     el.port.value = String(saved.fixedPort);
     (el.port.closest("details") as HTMLDetailsElement | null)?.setAttribute("open", "");

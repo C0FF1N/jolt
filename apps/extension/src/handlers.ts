@@ -12,9 +12,75 @@ export interface Cdp {
 
 export type ConsoleEntry = { type: string; text: string; timestamp: number };
 
+/** One page request, as seen by the Network domain. No headers or bodies: those can hold secrets. */
+export type NetEntry = {
+  method: string;
+  url: string;
+  type: string;
+  status?: number;
+  failed?: string;
+  ms?: number;
+  timestamp: number;
+};
+
+const SECRET_PARAM = /token|key|secret|passw|auth|session|sig|code|jwt/i;
+const MAX_URL = 300;
+
+/** Mask values of token-looking query params, then clamp: a logged URL must not leak a credential. */
+export function sanitizeUrl(raw: string): string {
+  let out = raw;
+  try {
+    const u = new URL(raw);
+    for (const k of [...u.searchParams.keys()]) if (SECRET_PARAM.test(k)) u.searchParams.set(k, "***");
+    out = u.toString();
+  } catch {
+    /* not a URL (data:, blob:): fall through to clamping */
+  }
+  return out.length > MAX_URL ? `${out.slice(0, MAX_URL)}…` : out;
+}
+
+export type ExtractKind = "tables" | "links" | "jsonld";
+const MAX_EXTRACT_ROWS = 200;
+const MAX_CELL = 300;
+
+/**
+ * Page-side script for browser_extract. Returns plain JSON (read-only DOM access, no input values,
+ * so password fields can never leak). `selector` scopes the search; rows are capped.
+ */
+export function extractExpression(kind: ExtractKind, selector?: string): string {
+  const root = selector ? `document.querySelector(${JSON.stringify(selector)})` : "document";
+  const cap = `const cap = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim().slice(0, ${MAX_CELL});`;
+  const bodies: Record<ExtractKind, string> = {
+    tables: `[...root.querySelectorAll('table')].slice(0, 10).map((t) => {
+      const rows = [...t.rows].slice(0, ${MAX_EXTRACT_ROWS + 1}).map((r) => [...r.cells].map((c) => cap(c.innerText)));
+      const head = t.tHead && t.tHead.rows[0] ? [...t.tHead.rows[0].cells].map((c) => cap(c.innerText)) : rows[0] || [];
+      const body = t.tHead && t.tHead.rows[0] ? rows.slice(t.tHead.rows.length) : rows.slice(1);
+      return { headers: head, rows: body.slice(0, ${MAX_EXTRACT_ROWS}) };
+    })`,
+    links: `[...root.querySelectorAll('a[href]')].slice(0, ${MAX_EXTRACT_ROWS}).map((a) => ({ text: cap(a.innerText || a.getAttribute('aria-label')), href: a.href }))`,
+    jsonld: `[...root.querySelectorAll('script[type="application/ld+json"]')].slice(0, 20).map((s) => { try { return JSON.parse(s.textContent); } catch { return null; } }).filter(Boolean)`,
+  };
+  return `(() => { ${cap} const root = ${root}; if (!root) return { error: 'selector matched nothing' }; return { data: ${bodies[kind]} }; })()`;
+}
+
+/** Newest-last filter used by browser_get_network. */
+export function filterNetwork(
+  log: NetEntry[],
+  o: { filter?: string; failedOnly?: boolean; type?: string; limit?: number },
+): NetEntry[] {
+  const needle = o.filter?.toLowerCase();
+  const limit = Math.min(Math.max(Math.trunc(o.limit ?? 50), 1), 200);
+  return log
+    .filter((e) => !needle || e.url.toLowerCase().includes(needle))
+    .filter((e) => !o.type || e.type.toLowerCase() === o.type.toLowerCase())
+    .filter((e) => !o.failedOnly || e.failed !== undefined || (e.status ?? 0) >= 400)
+    .slice(-limit);
+}
+
 export type HandlerDeps = {
   cdp: Cdp;
   consoleLog: () => ConsoleEntry[];
+  networkLog?: () => NetEntry[];
   limits?: Partial<SnapshotLimits>;
   /** Draw the visible AI cursor on click/hover. Defaults to on. */
   showCursor?: () => boolean;
@@ -23,9 +89,12 @@ export type HandlerDeps = {
 type Payload = Record<string, any>;
 const NAV_TIMEOUT_MS = 15_000;
 const MAX_VALUE_CHECKS = 50;
+const SCROLL_PAGE_FRACTION = 0.8;
+const FILE_CHOOSER_TIMEOUT_MS = 5_000;
 
-export function createHandlers({ cdp, consoleLog, limits, showCursor = () => true }: HandlerDeps) {
+export function createHandlers({ cdp, consoleLog, networkLog = () => [], limits, showCursor = () => true }: HandlerDeps) {
   let refs = new Map<string, number>();
+  let refMeta = new Map<string, { role: string; name: string }>();
 
   const lim = { ...DEFAULT_LIMITS, ...limits };
 
@@ -37,11 +106,12 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
       .catch(() => undefined);
   }
 
-  async function snapshot(): Promise<string> {
+  async function snapshot(mode?: string): Promise<string> {
     const { nodes } = await cdp.send<{ nodes: AXNode[] }>("Accessibility.getFullAXTree");
     await redactPasswordValues(nodes);
-    const built = buildSnapshot(nodes, lim);
+    const built = buildSnapshot(nodes, { ...lim, interactiveOnly: mode === "interactive" });
     refs = built.refs;
+    refMeta = built.meta;
     return built.yaml;
   }
 
@@ -100,9 +170,39 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
       });
       return { objectId: object.objectId, backendNodeId };
     } catch {
+      return await recover(ref);
+    }
+  }
+
+  /**
+   * The node behind a ref vanished (the page re-rendered it). Re-read the tree; if exactly one element
+   * has the same role and name, silently retarget the ref to it. Ambiguity or absence is a hard error:
+   * guessing could act on the wrong element.
+   */
+  async function recover(ref: string): Promise<{ objectId: string; backendNodeId: number }> {
+    const gone = new Error(`Element ref "${ref}" is no longer on the page. The page changed; take a new snapshot.`);
+    const want = refMeta.get(ref);
+    if (!want) throw gone;
+    const { nodes } = await cdp.send<{ nodes: AXNode[] }>("Accessibility.getFullAXTree");
+    const hits = nodes.filter(
+      (n) =>
+        !n.ignored &&
+        n.backendDOMNodeId !== undefined &&
+        String(n.role?.value) === want.role &&
+        String(n.name?.value ?? "").replace(/\s+/g, " ").trim().slice(0, lim.maxTextLength) === want.name.replace(/\\(.)/g, "$1"),
+    );
+    if (hits.length !== 1) {
       throw new Error(
-        `Element ref "${ref}" is no longer on the page. The page changed; take a new snapshot.`,
+        `Element ref "${ref}" is gone and ${hits.length === 0 ? "no" : "several"} element(s) match "${want.role} ${want.name}". Take a new snapshot.`,
       );
+    }
+    const backendNodeId = hits[0].backendDOMNodeId as number;
+    try {
+      const { object } = await cdp.send<{ object: { objectId: string } }>("DOM.resolveNode", { backendNodeId });
+      refs.set(ref, backendNodeId);
+      return { objectId: object.objectId, backendNodeId };
+    } catch {
+      throw gone;
     }
   }
 
@@ -133,6 +233,7 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
 
   async function navigateAndWait(start: () => Promise<unknown>): Promise<void> {
     refs = new Map(); // refs from the old document are stale after navigation
+    refMeta = new Map();
     // Register the load listener BEFORE starting navigation so a fast load is not missed.
     // Same-document navigations (hash change, history.pushState, SPA back/forward) never fire
     // "load", so they must also end the wait or each one would stall for the full cap.
@@ -181,9 +282,9 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
   const handlers: Record<string, (p: Payload) => Promise<unknown>> = {
     getUrl: async () => (await cdp.tab()).url,
     getTitle: async () => (await cdp.tab()).title,
-    browser_snapshot: snapshot,
-    browser_snapshot_bundle: async () => {
-      const [{ url, title }, yaml] = await Promise.all([cdp.tab(), snapshot()]);
+    browser_snapshot: async () => snapshot(),
+    browser_snapshot_bundle: async ({ mode }) => {
+      const [{ url, title }, yaml] = await Promise.all([cdp.tab(), snapshot(mode)]);
       return { url, title, snapshot: yaml };
     },
 
@@ -255,6 +356,67 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
         );
       }
     },
+    browser_upload_file: async ({ ref, paths }) => {
+      if (!Array.isArray(paths) || paths.length === 0 || paths.some((p) => typeof p !== "string")) {
+        throw new Error("`paths` must be a non-empty array of absolute file paths.");
+      }
+      const { objectId, backendNodeId } = await resolve(ref);
+      const isFileInput = await cdp.send<{ result: { value?: boolean } }>("Runtime.callFunctionOn", {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function(){ return this.tagName === 'INPUT' && this.type === 'file'; }`,
+      });
+      if (isFileInput.result.value) {
+        await cdp.send("DOM.setFileInputFiles", { files: paths, backendNodeId });
+        return;
+      }
+      // Not an <input type=file> (usually an "Upload" button): catch the chooser its click opens
+      // and feed the files to the input behind it, so no native dialog ever appears.
+      const opened = cdp.once("Page.fileChooserOpened", FILE_CHOOSER_TIMEOUT_MS);
+      opened.catch(() => undefined); // avoid an unhandled rejection if the click itself throws first
+      await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true });
+      try {
+        const { x, y } = await center(backendNodeId);
+        drawCursor("click", x, y);
+        await mouse("mouseMoved", x, y);
+        await mouse("mousePressed", x, y, { button: "left", clickCount: 1 });
+        await mouse("mouseReleased", x, y, { button: "left", clickCount: 1 });
+        const chooser = (await opened.catch(() => undefined)) as { backendNodeId?: number } | undefined;
+        if (chooser?.backendNodeId === undefined) {
+          throw new Error(
+            "Clicking that element did not open a file chooser. Pass the file input itself, or the button that opens it.",
+          );
+        }
+        await cdp.send("DOM.setFileInputFiles", { files: paths, backendNodeId: chooser.backendNodeId });
+      } finally {
+        await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => undefined);
+      }
+    },
+    browser_scroll: async ({ ref, direction, pixels }) => {
+      if (ref && !direction) {
+        const { backendNodeId } = await resolve(ref);
+        await cdp.send("DOM.scrollIntoViewIfNeeded", { backendNodeId });
+        return;
+      }
+      if (!["up", "down", "left", "right"].includes(direction)) {
+        throw new Error("Scroll needs a `direction` (up, down, left, right) or an element `ref`.");
+      }
+      const { cssVisualViewport: vp } = await cdp.send<{
+        cssVisualViewport: { clientWidth: number; clientHeight: number };
+      }>("Page.getLayoutMetrics");
+      // Wheel at the target (or viewport centre) so inner scroll containers, e.g. feeds, scroll too.
+      const at = ref
+        ? await center((await resolve(ref)).backendNodeId)
+        : { x: vp.clientWidth / 2, y: vp.clientHeight / 2 };
+      const horizontal = direction === "left" || direction === "right";
+      const page = horizontal ? vp.clientWidth : vp.clientHeight;
+      const amount = Math.round(pixels ?? page * SCROLL_PAGE_FRACTION);
+      const sign = direction === "up" || direction === "left" ? -1 : 1;
+      await mouse("mouseWheel", at.x, at.y, {
+        deltaX: horizontal ? sign * amount : 0,
+        deltaY: horizontal ? 0 : sign * amount,
+      });
+    },
     browser_press_key: async ({ key }) => pressKeyName(String(key)),
     browser_wait: async ({ time }) => {
       const ms = Math.max(0, Math.min(Number(time) || 0, 300)) * 1000;
@@ -297,6 +459,30 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
       return data;
     },
     browser_get_console_logs: async () => consoleLog(),
+    browser_extract: async (p: Payload) => {
+      const kind = p.kind as ExtractKind;
+      if (!["tables", "links", "jsonld"].includes(kind)) throw new Error(`Unknown extract kind "${String(p.kind)}"`);
+      const selector = typeof p.selector === "string" && p.selector ? p.selector.slice(0, 200) : undefined;
+      const res = await cdp.send<{ result?: { value?: { data?: unknown; error?: string } }; exceptionDetails?: unknown }>(
+        "Runtime.evaluate",
+        { expression: extractExpression(kind, selector), returnByValue: true },
+      );
+      const value = res.result?.value;
+      if (res.exceptionDetails || !value) throw new Error("Could not read the page (invalid selector or blocked page).");
+      if (value.error) throw new Error(value.error);
+      return value.data;
+    },
+    browser_save_pdf: async () => {
+      const { data } = await cdp.send<{ data: string }>("Page.printToPDF", { printBackground: true });
+      return data;
+    },
+    browser_get_network: async (p: Payload) =>
+      filterNetwork(networkLog(), {
+        filter: typeof p.filter === "string" ? p.filter : undefined,
+        type: typeof p.type === "string" ? p.type : undefined,
+        failedOnly: p.failedOnly === true,
+        limit: typeof p.limit === "number" ? p.limit : undefined,
+      }),
   };
 
   async function history(delta: -1 | 1) {
@@ -315,4 +501,4 @@ export function createHandlers({ cdp, consoleLog, limits, showCursor = () => tru
   return handlers;
 }
 
-export const CAPABILITIES = ["snapshotBundle", "waitFor"] as const;
+export const CAPABILITIES = ["snapshotBundle", "waitFor", "scroll", "snapshotMode", "upload", "network", "extract", "pdf"] as const;

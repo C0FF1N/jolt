@@ -20,6 +20,8 @@ const CONNECT_GRACE_MS = (() => {
   return Number.isFinite(v) && v >= 0 ? v : 4000;
 })();
 
+const WANT_WINDOW_MS = 120_000;
+
 /** Message types that only read page state and may overlap with each other. */
 const READ_ONLY = new Set<string>([
   "getUrl",
@@ -41,11 +43,34 @@ export class Context {
     throw new Error("Use context.link instead of context.ws");
   }
 
+  /** Epoch ms of the last tool call that found no tab; drives the popup's "wants a tab" highlight. */
+  private lastWantedAt = 0;
+
+  /** True when an AI call recently needed a tab and none is linked, so the popup can point at us. */
+  get wantsTab(): boolean {
+    return !this.hasWs() && Date.now() - this.lastWantedAt < WANT_WINDOW_MS;
+  }
+
+  /** Newest-last one-liners of what the AI just did; shown in the popup. Never contains typed text. */
+  readonly activity: string[] = [];
+
+  record(line: string): void {
+    this.activity.push(`${new Date().toTimeString().slice(0, 8)} ${line}`.slice(0, 120));
+    if (this.activity.length > 8) this.activity.shift();
+  }
+
+  /** Last snapshot the model was shown, for browser_snapshot {diff:true}. */
+  lastSnapshot: { mode: string; text: string } | undefined;
+
+  /** Set by the server so the error can name this project and port. */
+  identity = "";
+
   get link(): ExtensionLink {
     if (!this._link || !this._link.isOpen) {
+      this.lastWantedAt = Date.now();
       throw new BrowserMcpError(
         "NO_CONNECTION",
-        noConnectionMessage,
+        `${noConnectionMessage}${this.identity ? ` In the popup, pick the entry "${this.identity}".` : ""}`,
         undefined,
         "Open the extension popup on the target tab and click Connect.",
       );
@@ -73,7 +98,7 @@ export class Context {
   }
 
   /** Attach a new extension socket, rejecting anything pending on the old one. */
-  attach(ws: WebSocket, options: { onHello?: () => void } = {}): ExtensionLink {
+  attach(ws: WebSocket, options: { onHello?: () => void; pairingSecret?: string } = {}): ExtensionLink {
     this._link?.close(
       new BrowserMcpError(
         "REPLACED",
@@ -82,7 +107,7 @@ export class Context {
         "Retry; the new tab is now the automation target.",
       ),
     );
-    this._link = new ExtensionLink(ws, { onHello: options.onHello });
+    this._link = new ExtensionLink(ws, { onHello: options.onHello, pairingSecret: options.pairingSecret });
     for (const wake of [...this.attachWaiters]) wake();
     return this._link;
   }

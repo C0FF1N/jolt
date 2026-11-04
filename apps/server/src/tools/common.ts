@@ -58,6 +58,26 @@ export const pressKey: Tool = {
   },
 };
 
+const ScrollTool = z.object({
+  name: z.literal("browser_scroll"),
+  description: z.literal(
+    "Scroll the page (or an element, e.g. a feed) up/down/left/right, or scroll an element into view by ref. Returns no snapshot unless snapshot=full.",
+  ),
+  arguments: z.object({
+    direction: z.enum(["up", "down", "left", "right"]).optional().describe("Scroll direction."),
+    pixels: z.number().int().min(1).max(20000).optional().describe("Distance in pixels (default ~80% of the viewport)."),
+    element: z.string().optional().describe("Human-readable description of the element (when ref is given)."),
+    ref: z.string().optional().describe("Element ref from a snapshot: scroll inside it, or into view if no direction."),
+  }),
+});
+
+export const scroll: Tool = defineActionTool(
+  ScrollTool,
+  (a) => ({ action: "scroll", direction: a.direction, pixels: a.pixels, element: a.element, ref: a.ref }),
+  "status+snapshot",
+  false,
+);
+
 const WaitForArgs = z.object({
   text: z.string().min(1).max(500).optional().describe("Wait until this text appears on the page."),
   textGone: z.string().min(1).max(500).optional().describe("Wait until this text disappears."),
