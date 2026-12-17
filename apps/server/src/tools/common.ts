@@ -45,15 +45,19 @@ export const wait: Tool = {
   },
 };
 
+const PressKeyArgs = PressKeyTool.shape.arguments.extend({
+  repeat: z.number().int().min(1).max(100).optional().describe("Press the key this many times (default 1), e.g. ArrowDown through a long list."),
+});
+
 export const pressKey: Tool = {
   schema: {
     name: PressKeyTool.shape.name.value,
     description: PressKeyTool.shape.description.value,
-    inputSchema: zodToJsonSchema(PressKeyTool.shape.arguments),
+    inputSchema: zodToJsonSchema(PressKeyArgs),
   },
   handle: async (context, params) => {
-    const { key } = PressKeyTool.shape.arguments.parse(params);
-    const status = await perform(context, { action: "press_key", key });
+    const { key, repeat } = PressKeyArgs.parse(params);
+    const status = await perform(context, { action: "press_key", key, repeat });
     return { content: [{ type: "text", text: status }] };
   },
 };
@@ -97,3 +101,20 @@ export const waitFor: Tool = {
     return { content: [{ type: "text", text: status }] };
   },
 };
+
+const DragTool = z.object({
+  name: z.literal("browser_drag"),
+  description: z.literal(
+    "Press, move and release the mouse along a path: drag-and-drop, sliders, resizing, or drawing on a canvas with an armed tool. points = [start, ...waypoints, end]; each is {ref} (element centre), {ref,x,y} (offset from the element's top-left, e.g. inside a canvas) or {x,y} (viewport pixels).",
+  ),
+  arguments: z.object({
+    points: z
+      .array(z.object({ ref: z.string().optional(), x: z.number().optional(), y: z.number().optional() }))
+      .min(2)
+      .max(200)
+      .describe("Path of points; the button is held down from the first to the last."),
+    modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).max(4).optional().describe("Keys held during the drag, e.g. [\"Shift\"] to constrain proportions or [\"Alt\"] to duplicate."),
+  }),
+});
+
+export const drag: Tool = defineActionTool(DragTool, (a) => ({ action: "drag", points: a.points, modifiers: a.modifiers }), "status+snapshot");

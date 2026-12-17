@@ -51,13 +51,16 @@ browser session you are already logged into. Nothing leaves your computer except
 | Tool | What it does |
 |------|--------------|
 | `browser_snapshot` | Page as an accessibility tree. `mode: "interactive"` = controls only; `diff: true` = only what changed since your last snapshot. |
-| `browser_find` | Find elements by role/text; returns only the matches with refs. |
+| `browser_find` | Find elements by role/text; returns only the matches with refs. Elements inside cross-origin frames (embedded apps, editors) are included and keep their ref across snapshots. |
 | `browser_click` `browser_hover` `browser_type` `browser_select_option` `browser_upload_file` `browser_press_key` `browser_scroll` | Act on the page (also available inside `browser_batch`). |
+| `browser_click_text` | Click a visible element by its text: custom dropdown options, web-component buttons, items inside frames. Prefers matches in an open dialog. |
+| `browser_click_at` | Click a point of the last screenshot (asks first under `JOLT_POLICY=ask`). |
+| `browser_dialog` | Answer an alert/confirm/prompt/"Leave site?" dialog; while one is open other tools fail at once with `DIALOG_OPEN`. |
 | `browser_batch` | Several actions in one call, with a result per action. |
 | `browser_macro` | Save a routine under a name (`save`), run it with new values (`run`), `list`, `delete`. Elements are found by role/text at run time; use `{{var}}` for values such as passwords instead of saving them. |
 | `browser_tabs` | `list`, `open`, `switch`, `close`. Only the tab you connected plus tabs the AI opened itself are visible; it can never see or touch your other tabs, and it cannot close the one you connected. |
-| `browser_extract` | Tables (headers + rows), links or JSON-LD straight from the page; far cheaper than reading a snapshot. |
-| `browser_get_network` | Recent requests (method, URL, type, status, ms). No headers or bodies; token-like query values are masked. |
+| `browser_extract` | Tables (headers + rows), links, JSON-LD, or the text of every element matching a selector, straight from the page; far cheaper than reading a snapshot. |
+| `browser_get_network` | Recent requests (`#id`, method, URL, type, status, ms); `includeHeaders` adds response headers (no cookies or credentials); `responseOf` returns one body (100 KB cap, sign-in/token requests refused). Token-like query values are masked. |
 | `browser_save_pdf` | Print the page to a PDF in `JOLT_OUTPUT_DIR` (default: temp folder `jolt-output`). |
 | `browser_get_console_logs` `browser_screenshot` `browser_wait` `browser_wait_for` `browser_navigate` `browser_go_back` `browser_go_forward` | Diagnostics, waiting and navigation. |
 

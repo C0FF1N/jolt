@@ -10,6 +10,8 @@ import {
   isValidPort,
   pickServer,
   portRange,
+  cleanProfileName,
+  isTaken,
 } from "./policy";
 import type { ServerInfo } from "./types";
 
@@ -133,5 +135,19 @@ describe("auto-connect safety", () => {
     expect(autoTarget([free(9470, { connected: true })])).toBeUndefined();
     expect(autoTarget([free(9470, { connected: true, wanting: true })])).toBeUndefined();
     expect(autoTarget([])).toBeUndefined();
+  });
+});
+
+describe("multi-profile servers", () => {
+  const s = (connected: boolean, multi?: boolean) => ({ connected, multi }) as Parameters<typeof isTaken>[0];
+  it("a linked single-link server is taken; a multi-profile server never is", () => {
+    expect(isTaken(s(true))).toBe(true);
+    expect(isTaken(s(false))).toBe(false);
+    expect(isTaken(s(true, true))).toBe(false);
+  });
+  it("profile names are one plain line of at most 40 characters", () => {
+    expect(cleanProfileName("  Ads\n\tA  ")).toBe("Ads A");
+    expect(cleanProfileName("x".repeat(60))).toHaveLength(40);
+    expect(cleanProfileName(42)).toBe("");
   });
 });

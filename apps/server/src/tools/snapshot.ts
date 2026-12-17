@@ -86,21 +86,82 @@ export const find: Tool = {
 
 /** Interactive-snapshot lines (with refs) whose role and/or name match. Shared with macros. */
 export async function findLines(context: Context, role: string | undefined, text: string | undefined, limit: number): Promise<string[]> {
-  const snap = await captureAriaSnapshot(context, { mode: "interactive", maxChars: 0 });
-  const body = snap.content[0].type === "text" ? snap.content[0].text : "";
   const needle = text?.toLowerCase();
-  return body
-    .split("\n")
-    .filter((l) => /\[ref=e\d+\]/.test(l))
-    .filter((l) => (!role || new RegExp(`^\\s*- ${role.replace(/[^\w-]/g, "")}\\b`).test(l)) && (!needle || l.toLowerCase().includes(needle)))
-    .slice(0, limit)
-    .map((l) => l.trim().replace(/:$/, ""));
+  const match = async (mode: "interactive" | "full") => {
+    const snap = await captureAriaSnapshot(context, { mode, maxChars: 0 });
+    const body = snap.content[0].type === "text" ? snap.content[0].text : "";
+    return body
+      .split("\n")
+      .filter((l) => /\[ref=e\d+\]/.test(l))
+      .filter((l) => (!role || new RegExp(`^\\s*- ${role.replace(/[^\w-]/g, "")}\\b`).test(l)) && (!needle || l.toLowerCase().includes(needle)))
+      .slice(0, limit)
+      .map((l) => l.trim().replace(/:$/, ""));
+  };
+  // The interactive tree holds controls only; rows, cells, lists and named containers (the rows of a
+  // Google Ads grid, for example) exist only in the full tree, so look there before saying "none".
+  const seen = { ...context.lastSnapshot }; // the model is not shown these trees: keep diffs against what it saw
+  try {
+    const hits = await match("interactive");
+    return hits.length ? hits : await match("full");
+  } finally {
+    context.lastSnapshot = seen;
+  }
 }
 
+const ClickWithOptions = z.object({
+  name: ClickTool.shape.name,
+  description: ClickTool.shape.description,
+  arguments: ClickTool.shape.arguments.extend({
+    button: z.enum(["left", "right", "middle"]).optional().describe("right opens context menus (default left)."),
+    double: z.boolean().optional().describe("Double-click: enter edit mode, rename, open."),
+    modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).max(4).optional().describe("Keys held during the click."),
+  }),
+});
+
 export const click: Tool = defineActionTool(
-  ClickTool,
-  (a) => ({ action: "click", element: a.element, ref: a.ref }),
+  ClickWithOptions,
+  (a) => ({ action: "click", element: a.element, ref: a.ref, button: a.button, double: a.double, modifiers: a.modifiers }),
   "status+snapshot",
+);
+
+const ClickTextTool = z.object({
+  name: z.literal("browser_click_text"),
+  description: z.literal(
+    "Click a visible element by its text, without a ref. Use it for options of custom dropdowns that the snapshot does not list, and for buttons or links you can see in a screenshot. Snapshot defaults to none.",
+  ),
+  arguments: z.object({
+    text: z.string().min(1).max(500).describe("Visible text of the element to click, e.g. an option in an open dropdown."),
+    exact: z.boolean().optional().describe("Match the whole text only (default: whole text first, then contains)."),
+    nth: z.number().int().min(0).max(50).optional().describe("Which match to click when several are visible (0 = best)."),
+  }),
+});
+
+export const clickText: Tool = defineActionTool(
+  ClickTextTool,
+  (a) => ({ action: "click_text", text: a.text, exact: a.exact, nth: a.nth }),
+  "status+snapshot",
+  false,
+);
+
+const ClickAtTool = z.object({
+  name: z.literal("browser_click_at"),
+  description: z.literal(
+    "Click a point you can see in the most recent browser_screenshot, in that image's pixels. Use it only when neither a ref nor browser_click_text reaches the element (canvas, unusual widgets). Take a fresh screenshot first if the page moved. Snapshot defaults to none.",
+  ),
+  arguments: z.object({
+    x: z.number().min(0).max(20000).describe("Pixels from the left edge of the last screenshot."),
+    y: z.number().min(0).max(20000).describe("Pixels from the top edge of the last screenshot."),
+    button: z.enum(["left", "right", "middle"]).optional().describe("Default left."),
+    double: z.boolean().optional().describe("Double-click."),
+    modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).max(4).optional().describe("Keys held during the click."),
+  }),
+});
+
+export const clickAt: Tool = defineActionTool(
+  ClickAtTool,
+  (a) => ({ action: "click_at", x: a.x, y: a.y, button: a.button, double: a.double, modifiers: a.modifiers }),
+  "status+snapshot",
+  false,
 );
 
 export const hover: Tool = defineActionTool(

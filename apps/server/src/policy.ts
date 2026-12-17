@@ -53,16 +53,19 @@ const RISKY_NAME = /\b(submit|pay|buy|purchase|order|checkout|delete|remove|conf
  * judgement on the element's name for clicks, and typing that submits. Typed text is never inspected
  * or shown. Pure so it can be tested.
  */
-export function needsApproval(a: { action: string; element?: string; submit?: boolean }): boolean {
+export function needsApproval(a: { action: string; element?: string; text?: string; submit?: boolean }): boolean {
   if (a.action === "upload_file") return true;
+  if (a.action === "click_at") return true; // nothing names the target, so the user decides
   if (a.action === "click") return RISKY_NAME.test(a.element ?? "");
+  if (a.action === "click_text") return RISKY_NAME.test(a.text ?? "");
   if (a.action === "type") return a.submit === true && RISKY_NAME.test(a.element ?? "") ;
   return false;
 }
 
 /** One line for the approval card; never includes typed text or file contents. */
-export function approvalSummary(a: { action: string; element?: string; paths?: string[]; submit?: boolean }): string {
-  const el = (a.element ?? "element").slice(0, 80);
+export function approvalSummary(a: { action: string; element?: string; text?: string; paths?: string[]; submit?: boolean; x?: number; y?: number }): string {
+  if (a.action === "click_at") return `Click at (${a.x}, ${a.y}) in the last screenshot`;
+  const el = (a.element ?? (a.action === "click_text" ? a.text : undefined) ?? "element").slice(0, 80);
   if (a.action === "upload_file") return `Upload ${a.paths?.length ?? 0} file(s) to "${el}"`;
   if (a.action === "type") return `Type into "${el}" and submit`;
   return `Click "${el}"`;

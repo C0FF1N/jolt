@@ -8,7 +8,9 @@ import {
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
-import { Context } from "@/context";
+import { Hub } from "@/hub";
+import { ExtensionLink } from "@/transport/link";
+import { PROFILE_ARG } from "@/tools/profiles";
 import { BrowserMcpError } from "@/errors";
 import type { Resource } from "@/resources/resource";
 import type { Tool, ToolResult } from "@/tools/tool";
@@ -17,6 +19,21 @@ import { loadPairingSecret } from "@/pairing";
 import { createWebSocketServer } from "@/ws";
 
 const PROTOCOL_VERSION = 2;
+
+/** Short code that tells sessions apart in the popup, even two in the same folder (no 0/O, 1/I/L). */
+export function sessionCode(rand: () => number = Math.random): string {
+  const alphabet = "ACDEFGHJKMNPQRTUVWXY3479";
+  return Array.from({ length: 4 }, () => alphabet[Math.floor(rand() * alphabet.length)]).join("");
+}
+/** An extension that has not said hello by then is an older one: link it as the "default" profile. */
+const NO_HELLO_MS = 1_000;
+
+/** Every tool (except the profile list itself) takes an optional `profile`; tools never see it. */
+function withProfileArg(schema: Tool["schema"]): Tool["schema"] {
+  const input = schema.inputSchema as { properties?: Record<string, unknown> };
+  if (schema.name === "browser_profiles" || typeof input.properties !== "object") return schema;
+  return { ...schema, inputSchema: { ...input, properties: { ...input.properties, profile: PROFILE_ARG } } as Tool["schema"]["inputSchema"] };
+}
 
 type Options = {
   name: string;
@@ -41,7 +58,7 @@ function resultBytes(result: ToolResult): number {
 
 export async function createServerWithTools(options: Options): Promise<Server> {
   const { name, version, tools, resources } = options;
-  const context = new Context();
+  const hub = new Hub();
   const server = new Server(
     { name, version },
     {
@@ -57,6 +74,7 @@ export async function createServerWithTools(options: Options): Promise<Server> {
   /** Project folder this session runs in: the only thing that tells several identical clients apart. */
   const label = basename(process.cwd()).slice(0, 48);
   const startedAt = Date.now();
+  const code = sessionCode();
   const pairingSecret = loadPairingSecret();
   const info = () => ({
     pairing: pairingSecret !== undefined,
@@ -67,16 +85,20 @@ export async function createServerWithTools(options: Options): Promise<Server> {
     port,
     startedAt,
     client: server.getClientVersion()?.name ?? null,
-    connected: context.hasWs(),
+    connected: hub.hasWs(),
+    /** Several browser profiles may link at once; a newer extension must not treat us as busy. */
+    multi: true,
+    profiles: hub.profiles.map((c) => ({ id: c.profile.id, name: c.profile.name, connected: c.hasWs() })),
     label,
-    wanting: context.wantsTab,
-    recent: context.activity,
+    code,
+    wanting: hub.wantsTab,
+    recent: hub.activity,
   });
 
   const bridge = await createWebSocketServer(undefined, { info });
   const { wss } = bridge;
   port = bridge.port;
-  context.identity = `${label} :${port}`;
+  hub.setIdentity(`${label} :${port} · ${code}`);
   console.error(`[${name}] ready for the browser extension on ws://127.0.0.1:${port}`);
   wss.on("error", (error) => {
     console.error(`WebSocket server error: ${error.message}`);
@@ -84,17 +106,30 @@ export async function createServerWithTools(options: Options): Promise<Server> {
 
   wss.on("connection", (websocket) => {
     websocket.on("error", () => undefined); // per-socket errors are handled by ExtensionLink
-    // A new connection replaces (and rejects pending work on) the old one.
-    context.attach(websocket, {
+    // Routed by the profile the extension names in hello; the same profile reconnecting replaces
+    // its old link (rejecting that link's pending work), other profiles are left alone.
+    let bound: ReturnType<Hub["attach"]>;
+    const link: ExtensionLink = new ExtensionLink(websocket, {
       pairingSecret,
-      onHello: () => context.notifyExtension("welcome", info()),
+      onHello: (profile) => {
+        // A link keeps the profile it first named; a later hello may only rename it.
+        const p = bound ? { id: bound.profile.id, name: profile?.name ?? bound.profile.name } : profile;
+        bound = hub.attach(link, p) ?? bound;
+        bound?.notifyExtension("welcome", { ...info(), profile: bound.profile });
+      },
     });
+    hub.addPending(link);
+    if (!pairingSecret) {
+      setTimeout(() => {
+        if (!bound && link.isOpen) bound = hub.attach(link, undefined);
+      }, NO_HELLO_MS).unref();
+    }
   });
   // The MCP handshake can finish after the extension connected; refresh the client name it shows.
-  server.oninitialized = () => context.notifyExtension("welcome", info());
+  server.oninitialized = () => hub.notifyAll("welcome", (c) => ({ ...info(), profile: c.profile }));
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools: tools.map((tool) => tool.schema) };
+    return { tools: tools.map((tool) => withProfileArg(tool.schema)) };
   });
 
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
@@ -116,7 +151,8 @@ export async function createServerWithTools(options: Options): Promise<Server> {
 
       let result: ToolResult;
       try {
-        result = await tool.handle(context, request.params.arguments);
+        const { profile, ...args } = (request.params.arguments ?? {}) as Record<string, unknown>;
+        result = await tool.handle(hub.pick(typeof profile === "string" ? profile : undefined), args);
       } catch (error) {
         result = errorResult(error);
       }
@@ -138,7 +174,7 @@ export async function createServerWithTools(options: Options): Promise<Server> {
       return { contents: [] };
     }
 
-    const contents = await resource.read(context, request.params.uri);
+    const contents = await resource.read(hub.pick(), request.params.uri);
     return { contents };
   });
 
@@ -149,7 +185,7 @@ export async function createServerWithTools(options: Options): Promise<Server> {
     await closeProtocol();
     // Close the extension link first (it terminates the socket); closing the bridge waits for
     // every client socket to end, so doing it first stalls shutdown while a tab is connected.
-    await context.close();
+    await hub.close();
     await bridge.close();
   };
 

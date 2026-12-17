@@ -40,16 +40,18 @@ const NetworkArgs = z.object({
   type: z.string().max(30).optional().describe("Resource type: XHR, Fetch, Document, Script, Image, Stylesheet..."),
   failedOnly: z.boolean().optional().describe("Only failed requests and HTTP status >= 400."),
   limit: z.number().int().min(1).max(200).optional().describe("Newest N matches (default 50)."),
+  includeHeaders: z.boolean().optional().describe("Also list each response's headers (cookies and credentials are never shown)."),
+  responseOf: z.string().max(100).optional().describe("Return the response body of this request id (the #id shown in the list) instead of listing. Capped at 100 KB; sign-in/token requests are refused."),
 });
 
-type NetRow = { method: string; url: string; type: string; status?: number; failed?: string; ms?: number };
+type NetRow = { id?: string; method: string; url: string; type: string; status?: number; failed?: string; ms?: number; headers?: Record<string, string> };
 
 /** Read-only: the page's recent requests (no headers or bodies; token-like query values are masked). */
 export const getNetwork: Tool = {
   schema: {
     name: "browser_get_network",
     description:
-      "List the connected tab's recent network requests (method, URL, type, status, duration), newest last. Use it to find the API a page calls or why something failed. Only requests made after Jolt connected are listed. Headers and bodies are not included.",
+      "List the connected tab's recent network requests (#id, status, method, type, URL, duration), newest last. Use it to find the API a page calls or why something failed. Only requests made after Jolt connected are listed. includeHeaders adds response headers; responseOf: \"<id>\" returns one response body (JSON a widget fetched, for example) with the page's own cookies and auth.",
     inputSchema: zodToJsonSchema(NetworkArgs),
   },
   handle: async (context, params) => {
@@ -62,12 +64,23 @@ export const getNetwork: Tool = {
         "Update the Jolt extension, then reconnect.",
       );
     }
-    const rows = (await context.sendCustom("browser_get_network", args)) as NetRow[];
-    const text = rows.length
-      ? rows
-          .map((r) => `${r.status ?? (r.failed ? "ERR" : "...")} ${r.method} ${r.type} ${r.url}${r.ms !== undefined ? ` ${r.ms}ms` : ""}${r.failed ? ` (${r.failed})` : ""}`)
-          .join("\n")
-      : "No matching requests.";
+    if (args.responseOf !== undefined) {
+      await requireCapability(context, "netBodies", "browser_get_network", "reading response bodies");
+      const r = (await context.sendCustom("browser_get_response", { requestId: args.responseOf })) as {
+        url: string; body?: string; binary?: boolean; bytes?: number; truncated?: boolean;
+      };
+      const text = r.binary
+        ? `${r.url}\n(binary body, about ${r.bytes} bytes; not shown)`
+        : `${r.url}\n${r.body ?? ""}${r.truncated ? "\n[body truncated at 100 KB]" : ""}`;
+      return { content: [{ type: "text", text }] };
+    }
+    const { responseOf: _r, includeHeaders, ...filters } = args;
+    const rows = (await context.sendCustom("browser_get_network", filters)) as NetRow[];
+    const line = (r: NetRow) =>
+      `${r.id ? `#${r.id} ` : ""}${r.status ?? (r.failed ? "ERR" : "...")} ${r.method} ${r.type} ${r.url}${r.ms !== undefined ? ` ${r.ms}ms` : ""}${r.failed ? ` (${r.failed})` : ""}`;
+    const head = (r: NetRow) =>
+      includeHeaders && r.headers ? Object.entries(r.headers).map(([k, v]) => `\n    ${k}: ${v}`).join("") : "";
+    const text = rows.length ? rows.map((r) => line(r) + head(r)).join("\n") : "No matching requests.";
     return { content: [{ type: "text", text }] };
   },
 };
@@ -79,8 +92,8 @@ async function requireCapability(context: Context, cap: string, tool: string, wh
 }
 
 const ExtractArgs = z.object({
-  kind: z.enum(["tables", "links", "jsonld"]).describe("tables: every <table> as headers+rows; links: text+href; jsonld: structured data (schema.org) blocks."),
-  selector: z.string().max(200).optional().describe("CSS selector to limit the search to one part of the page."),
+  kind: z.enum(["tables", "links", "jsonld", "text"]).describe("tables: every <table> as headers+rows; links: text+href (use it to get a link's URL); jsonld: structured data (schema.org) blocks; text: the visible text of every element matching selector (up to 50, 2000 chars each)."),
+  selector: z.string().max(200).optional().describe("CSS selector: limits tables/links/jsonld to one part of the page; for text, the elements to read (e.g. \".card .description\")."),
 });
 
 /** Read-only: structured data straight from the DOM, far cheaper than reading a snapshot. */
@@ -93,6 +106,7 @@ export const extract: Tool = {
   handle: async (context, params) => {
     const args = ExtractArgs.parse(params ?? {});
     await requireCapability(context, "extract", "browser_extract", "extraction");
+    if (args.kind === "text") await requireCapability(context, "extractText", "browser_extract", "text extraction");
     const data = await context.sendCustom("browser_extract", args);
     return { content: [{ type: "text", text: JSON.stringify(data) }] };
   },
@@ -129,6 +143,30 @@ export const savePdf: Tool = {
   },
 };
 
+const DialogArgs = z.object({
+  accept: z.boolean().describe("true = OK / Leave / Confirm; false = Cancel / Stay."),
+  promptText: z.string().max(2000).optional().describe("Text to enter in a prompt() dialog."),
+});
+const dialogPolicy = readPolicy();
+
+/** Answer an alert/confirm/prompt/"Leave site?" dialog; until then the page is frozen and other tools fail with DIALOG_OPEN. */
+export const dialog: Tool = {
+  schema: {
+    name: "browser_dialog",
+    description:
+      "Answer the JavaScript dialog the page has open (alert, confirm, prompt, or \"Leave site?\"). While one is open every other page tool fails with DIALOG_OPEN naming it.",
+    inputSchema: zodToJsonSchema(DialogArgs),
+  },
+  handle: async (context, params) => {
+    const a = DialogArgs.parse(params ?? {});
+    if (a.accept) enforcePolicy(dialogPolicy, "dialog_accept"); // dismissing is always allowed, even read-only
+    await requireCapability(context, "dialog", "browser_dialog", "answering dialogs");
+    const d = (await context.sendCustom("browser_dialog", a)) as { type?: string; message?: string };
+    context.record?.(`dialog ${a.accept ? "accept" : "dismiss"}`);
+    return { content: [{ type: "text", text: `${a.accept ? "Accepted" : "Dismissed"} the ${d?.type ?? ""} dialog${d?.message ? ` "${d.message}"` : ""}.` }] };
+  },
+};
+
 const TabsArgs = z.object({
   op: z.enum(["list", "open", "switch", "close"]),
   tabId: z.number().int().optional().describe("switch/close: a tab id from list."),
@@ -160,7 +198,7 @@ export const tabs: Tool = {
     }
     await requireCapability(context, "tabs", "browser_tabs", "tab control");
     const out = (await context.sendCustom("browser_tabs", a, { timeoutMs: 30_000 })) as TabRow[] | TabRow | { closed: number };
-    if (a.op !== "list") context.lastSnapshot = undefined; // a diff against another tab would mislead
+    if (a.op !== "list") context.lastSnapshot = {}; // a diff against another tab would mislead
     context.record?.(`tabs ${a.op}${a.tabId !== undefined ? ` ${a.tabId}` : ""}`);
     const fmt = (r: TabRow) => `${r.current ? "*" : " "} ${r.id}  ${r.title || "(untitled)"}  ${r.url}`;
     const text = Array.isArray(out) ? (out.length ? out.map(fmt).join("\n") : "No tabs.") : "closed" in out ? `Closed tab ${out.closed}.` : `Active tab:\n${fmt(out)}`;
@@ -168,16 +206,30 @@ export const tabs: Tool = {
   },
 };
 
+const DEFAULT_SCREENSHOT_WIDTH = 1280;
+const ScreenshotArgs = ScreenshotTool.shape.arguments.extend({
+  maxWidth: z
+    .number()
+    .int()
+    .min(0)
+    .max(8000)
+    .optional()
+    .describe(`Largest image width in pixels (default ${DEFAULT_SCREENSHOT_WIDTH}); the page is scaled down to fit. 0 = full resolution.`),
+});
+
 export const screenshot: Tool = {
   schema: {
     name: ScreenshotTool.shape.name.value,
     description: ScreenshotTool.shape.description.value,
-    inputSchema: zodToJsonSchema(ScreenshotTool.shape.arguments),
+    inputSchema: zodToJsonSchema(ScreenshotArgs),
   },
-  handle: async (context, _params) => {
+  handle: async (context, params) => {
+    const { maxWidth } = ScreenshotArgs.parse(params ?? {});
+    const width = maxWidth ?? DEFAULT_SCREENSHOT_WIDTH;
+    // Older extensions ignore maxWidth and return full resolution, so no capability check is needed.
     const screenshot = await context.sendSocketMessage(
       "browser_screenshot",
-      {},
+      (width > 0 ? { maxWidth: width } : {}) as Record<string, never>,
     );
     return {
       content: [

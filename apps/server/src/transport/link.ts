@@ -19,8 +19,15 @@ const HelloFrame = z.object({
   payload: z.object({
     protocolVersion: z.number().int(),
     capabilities: z.array(z.string()).max(64),
+    /** Which Chrome profile this is (one extension instance per profile). Older extensions omit it. */
+    profile: z
+      .object({ id: z.string().regex(/^[\w-]{1,64}$/), name: z.string().max(48) })
+      .optional()
+      .catch(undefined),
   }),
 });
+
+export type ProfileId = { id: string; name: string };
 
 const AuthFrame = z.object({
   type: z.literal("auth"),
@@ -35,7 +42,7 @@ export type LinkOptions = {
   /** Frames larger than this are dropped (protects the server's memory). */
   maxFrameBytes?: number;
   /** Called when the extension announces itself (new-protocol extensions only). */
-  onHello?: () => void;
+  onHello?: (profile: ProfileId | undefined) => void;
 };
 
 type Pending = {
@@ -59,7 +66,7 @@ export class ExtensionLink {
   private readonly maxPending: number;
   private readonly defaultTimeoutMs: number;
   private readonly maxFrameBytes: number;
-  private readonly onHello: (() => void) | undefined;
+  private readonly onHello: ((profile: ProfileId | undefined) => void) | undefined;
   private closed = false;
   private readonly pairingSecret: string | undefined;
   private readonly serverNonce = newNonce();
@@ -238,7 +245,7 @@ export class ExtensionLink {
       this.protocolVersion = hello.data.payload.protocolVersion;
       this.capabilities = new Set(hello.data.payload.capabilities);
       trace("ws.hello", { protocolVersion: this.protocolVersion });
-      this.onHello?.();
+      this.onHello?.(hello.data.payload.profile);
       return;
     }
     const res = ResponseFrame.safeParse(json);
