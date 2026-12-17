@@ -1,4 +1,3 @@
-import type { WebSocket } from "ws";
 
 import { env } from "@repo/config/env";
 import { mcpConfig } from "@repo/config/mcp.config";
@@ -6,7 +5,8 @@ import type { MessagePayload, MessageType } from "@repo/messaging/types";
 import type { SocketMessageMap } from "@repo/types/messages/ws";
 
 import { BrowserMcpError } from "@/errors";
-import { ExtensionLink } from "@/transport/link";
+import type { ExtensionLink, ProfileId } from "@/transport/link";
+import type { Hub } from "@/hub";
 
 const noConnectionMessage = `No browser tab is connected. Open the Jolt extension on the tab you want to automate and press Connect (it finds this server by itself).`;
 
@@ -32,8 +32,25 @@ const READ_ONLY = new Set<string>([
   "browser_get_console_logs",
 ]);
 
+/** One connected browser profile: its link, its own action queue and its own snapshot state. */
 export class Context {
   private _link: ExtensionLink | undefined;
+
+  /** Which Chrome profile this context drives; "default" for extensions that do not say. */
+  profile: ProfileId = { id: "default", name: "default" };
+
+  /** The hub this context belongs to (lists the other profiles for browser_profiles). */
+  hub?: Hub;
+
+  /**
+   * `activity`: shared with the other profiles so the popup shows one list.
+   * `failure`: set on a stand-in context (several profiles and none chosen, or an unknown one): any
+   * use of the browser throws it, but tools that never touch the browser still work.
+   */
+  constructor(
+    readonly activity: string[] = [],
+    private readonly failure?: BrowserMcpError,
+  ) {}
   private attachWaiters = new Set<() => void>();
   /** Tail of the queue of state-changing operations (one tab => one at a time). */
   private writeTail: Promise<unknown> = Promise.resolve();
@@ -51,21 +68,30 @@ export class Context {
     return !this.hasWs() && Date.now() - this.lastWantedAt < WANT_WINDOW_MS;
   }
 
-  /** Newest-last one-liners of what the AI just did; shown in the popup. Never contains typed text. */
-  readonly activity: string[] = [];
+  /** Set by the hub: the profile name to prefix activity lines with, or "" when only one is linked. */
+  tag: () => string = () => "";
 
+  /** Newest-last one-liners of what the AI just did; shown in the popup. Never contains typed text. */
   record(line: string): void {
-    this.activity.push(`${new Date().toTimeString().slice(0, 8)} ${line}`.slice(0, 120));
+    const tag = this.tag();
+    this.activity.push(`${new Date().toTimeString().slice(0, 8)} ${tag ? `[${tag}] ` : ""}${line}`.slice(0, 120));
     if (this.activity.length > 8) this.activity.shift();
   }
 
-  /** Last snapshot the model was shown, for browser_snapshot {diff:true}. */
-  lastSnapshot: { mode: string; text: string } | undefined;
+  /** Site guides already pointed out to this profile (the hint is shown once). */
+  readonly hintedGuides = new Set<string>();
+
+  /**
+   * Last snapshot the model was shown, per mode, for browser_snapshot {diff:true}. One slot per mode so
+   * the interactive snapshots taken after actions and by browser_find do not erase the full one.
+   */
+  lastSnapshot: Partial<Record<"full" | "interactive", string>> = {};
 
   /** Set by the server so the error can name this project and port. */
   identity = "";
 
   get link(): ExtensionLink {
+    if (this.failure) throw this.failure;
     if (!this._link || !this._link.isOpen) {
       this.lastWantedAt = Date.now();
       throw new BrowserMcpError(
@@ -80,6 +106,7 @@ export class Context {
 
   /** Like `link`, but first gives a dropped extension a moment to reconnect. */
   async requireLink(graceMs: number = CONNECT_GRACE_MS): Promise<ExtensionLink> {
+    if (this.failure) throw this.failure;
     if (this._link?.isOpen) return this._link;
     if (graceMs > 0 && !this._link?.saidGoodbye) await this.waitForAttach(graceMs);
     return this.link;
@@ -98,22 +125,29 @@ export class Context {
   }
 
   /** Attach a new extension socket, rejecting anything pending on the old one. */
-  attach(ws: WebSocket, options: { onHello?: () => void; pairingSecret?: string } = {}): ExtensionLink {
-    this._link?.close(
-      new BrowserMcpError(
-        "REPLACED",
-        "Another browser tab connected and replaced this connection.",
-        undefined,
-        "Retry; the new tab is now the automation target.",
-      ),
-    );
-    this._link = new ExtensionLink(ws, { onHello: options.onHello, pairingSecret: options.pairingSecret });
+  attach(link: ExtensionLink): ExtensionLink {
+    if (this._link && this._link !== link) {
+      this._link.close(
+        new BrowserMcpError(
+          "REPLACED",
+          "Another browser tab connected and replaced this connection.",
+          undefined,
+          "Retry; the new tab is now the automation target.",
+        ),
+      );
+    }
+    this._link = link;
     for (const wake of [...this.attachWaiters]) wake();
     return this._link;
   }
 
   hasWs(): boolean {
     return !!this._link?.isOpen;
+  }
+
+  /** The user disconnected this profile on purpose (not a transient drop it will heal from). */
+  get leftOnPurpose(): boolean {
+    return !this.hasWs() && !!this._link?.saidGoodbye;
   }
 
   /** Push an informational frame to the connected extension (no-op when none). */

@@ -36,6 +36,16 @@ export function backoffMs(attempt: number, rand: () => number = Math.random): nu
  * Which server to use when several are running: the one the user used last if it is still up,
  * otherwise the newest (the client they just launched), otherwise the lowest port.
  */
+/** Another browser holds this server's only link. A multi-profile server is never taken. */
+export function isTaken(s: ServerInfo): boolean {
+  return s.connected && s.multi !== true;
+}
+
+/** A profile name from storage or the popup: plain text, single line, at most 40 characters. */
+export function cleanProfileName(raw: unknown): string {
+  return typeof raw === "string" ? raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 40) : "";
+}
+
 export function pickServer(found: ServerInfo[], preferredPort?: number): ServerInfo | undefined {
   if (found.length === 0) return undefined;
   const preferred = found.find((s) => s.port === preferredPort);
@@ -92,6 +102,6 @@ export function hostOf(url: string | undefined): string | undefined {
  * handing a tab to the wrong session is worse than asking.
  */
 export function autoTarget(servers: ServerInfo[]): ServerInfo | undefined {
-  const free = servers.filter((s) => !s.connected);
+  const free = servers.filter((s) => !isTaken(s));
   return free.find((s) => s.wanting) ?? (free.length === 1 ? free[0] : undefined);
 }

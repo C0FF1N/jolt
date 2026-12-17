@@ -1,6 +1,6 @@
 {
   "name": "jolt",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Jolt: visible, self-healing, local AI control of one browser tab for MCP clients (server + Chrome extension). A fork of the Browser MCP server with its own extension.",
   "author": "C0FF1N",

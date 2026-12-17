@@ -24,6 +24,18 @@ describe("resolveKey", () => {
     expect(resolveKey("/").text).toBe("/");
   });
 
+  it("never sends punctuation as a control key's code", () => {
+    // "." used to go out as VK 46 (Delete) and "-" as VK 45 (Insert), typing nothing.
+    expect(resolveKey(".")).toMatchObject({ code: "Period", windowsVirtualKeyCode: 190, text: "." });
+    expect(resolveKey("-")).toMatchObject({ code: "Minus", windowsVirtualKeyCode: 189, text: "-" });
+    expect(resolveKey(":")).toMatchObject({ code: "Semicolon", windowsVirtualKeyCode: 186, text: ":" });
+    expect(resolveKey("@")).toMatchObject({ code: "Digit2", text: "@" });
+    expect(resolveKey("₹")).toMatchObject({ windowsVirtualKeyCode: 0, text: "₹" });
+    for (const c of "!@#$%^&*()_+-=[]{};:'\",.<>/?`~|\\") {
+      expect([8, 9, 13, 27, 33, 34, 35, 36, 37, 38, 39, 40, 45, 46]).not.toContain(resolveKey(c).windowsVirtualKeyCode);
+    }
+  });
+
   it("rejects unknown multi-character names with the supported list", () => {
     expect(() => resolveKey("F13")).toThrow(/Unsupported key "F13"/);
   });

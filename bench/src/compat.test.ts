@@ -59,7 +59,7 @@ describe.skipIf(!built)("tool contract vs upstream baseline", () => {
       .map((t) => t.name)
       .filter((n) => !base.some((b) => b.name === n))
       .sort();
-    expect(added).toEqual(["browser_batch", "browser_extract", "browser_find", "browser_get_network", "browser_macro", "browser_save_pdf", "browser_scroll", "browser_tabs", "browser_upload_file", "browser_wait_for"]);
+    expect(added).toEqual(["browser_batch", "browser_click_at", "browser_click_text", "browser_dialog", "browser_drag", "browser_extract", "browser_find", "browser_get_network", "browser_guide", "browser_macro", "browser_profiles", "browser_save_pdf", "browser_scroll", "browser_tabs", "browser_upload_file", "browser_wait_for"]);
   });
 
   it("only adds optional properties to existing tools", async () => {

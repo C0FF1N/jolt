@@ -5,7 +5,63 @@ project uses [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-17
+
+Fixes from the 2026-12-16/17 field notes in `update.md` (Shopify admin, embedded apps, theme editor).
+
 ### Added
+
+- **Cross-origin iframes.** Out-of-process frames (embedded Shopify apps, the theme editor, most SaaS embeds) are
+  attached as child debugger sessions. Their elements appear in `browser_snapshot`/`browser_find` with refs, and
+  click, type, select, hover, drag, scroll and upload (including file choosers opened inside the frame) work on them.
+  `browser_click_text` searches the page first, then each frame. Needs Chrome 125+ (manifest minimum raised).
+- **`browser_dialog { accept, promptText? }`.** An open alert/confirm/prompt/"Leave site?" dialog no longer freezes every
+  tool for 30 s: calls fail at once with `DIALOG_OPEN` naming the dialog, and calls in flight when it opens are aborted.
+  Dismissing is allowed even in read-only mode.
+- **`browser_click_at { x, y }`** (and batch action `click_at`): click a point of the last screenshot, in its pixels.
+  Always asks for approval under `JOLT_POLICY=ask`.
+- `browser_get_network`: `#id` per request, `includeHeaders` (cookies and credentials removed), and `responseOf: "<id>"`
+  to read one response body (100 KB cap; sign-in/token/session URLs refused).
+- `browser_extract { kind: "text", selector }`: visible text of every match (up to 50) in one call.
+
+### Fixed
+
+- Refs are stable: an element keeps its ref across snapshots and a ref number is never given to another element, also
+  across tabs. A ref from an older snapshot or another tab now fails instead of clicking whatever took its number.
+- Web-component buttons (shadow DOM, e.g. Shopify's `<s-internal-button>`) are no longer reported as "covered by" their
+  own host; `browser_click_text` searches open shadow roots.
+- `browser_click_text` prefers matches inside an open dialog over look-alikes on the page behind it.
+- Screenshots after scrolling: the scaled capture clipped at the top of the page instead of the current viewport, and could
+  return a stale frame. The clip now follows the scroll position, after a fresh frame.
+- Tabs opened or switched to with `browser_tabs` are brought to the front (background tabs rendered blank and lazy widgets
+  never loaded); the page gets focus emulation.
+- Tabs opened by a link with `rel=noopener` (Gmail) right after the AI clicked are adopted into `browser_tabs`.
+- `browser_press_key "."` (and other punctuation) sent Delete/Insert key codes; punctuation now maps to its real key.
+
+### Added
+
+- **Several Chrome profiles in one session.** Each profile's Jolt links to the same server under its own profile id
+  (random, saved once) and name (new "Profile name" field in the popup). Every tool takes an optional `profile`
+  (name or id); work in different profiles runs in parallel, actions inside one profile stay ordered. A profile that
+  reconnects replaces only its own link. With more than one profile linked, a call without `profile` is refused
+  (also while some are briefly away), never guessed. Up to 10 profiles. New `browser_profiles` lists them with the
+  page each is on. Older extensions keep working as the "default" profile.
+- **Session codes.** Each server has a short code (e.g. `K7QX`) shown on its popup entry and in `/info`;
+  `browser_profiles` and NO_CONNECTION errors name this session's entry ("folder :9472 · K7QX"), so the right
+  session is easy to pick when several are open.
+- **`browser_guide`** with a built-in Google Ads playbook (layout, where each page is, shortcuts, data recipes,
+  gotchas). A snapshot on ads.google.com points to it once per profile.
+- Merged the 2026-11-14 field-note fixes from the other Jolt copy (see `update.md`): `browser_click_text { text, exact?, nth? }`
+  (also a batch action; asks for approval on risky text under `JOLT_POLICY=ask`), `browser_press_key.repeat` (1-100),
+  `browser_screenshot.maxWidth` (default 1280 px, `0` = full size). `browser_type` falls back to script focus, then a click,
+  when `DOM.focus` is refused. A ref to a detached node is re-found by role+name instead of acting on the dead node. Each
+  mouse event waits at most 1.5 s for Chrome's reply (no more 5 s long presses on comboboxes). Console entries carry the
+  page `url` and are cleared when the main frame navigates. Popups opened by an owned tab (OAuth windows) join `browser_tabs`.
+  New extension capabilities: `clickText`, `screenshotScale`.
+- `browser_drag`: press, move (interpolated) and release along a path of points. Works for drag-and-drop, sliders and drawing on canvases (e.g. Penpot's shape tools). Points are `{ref}` (centre), `{ref,x,y}` (offset inside the element) or `{x,y}` (viewport). Also usable in `browser_batch`.
+- `browser_click` gains `button` (right/middle), `double` and `modifiers`; `browser_drag` gains `modifiers`. Needs the extension's new `pointer` capability.
+- `learnings.md`: Penpot tools, shortcuts and recipes for driving it with Jolt.
+- `browser_navigate` now accepts `data:` URLs (still blocked when `JOLT_ALLOWED_HOSTS` is set).
 
 - **Sessions are told apart.** The server reports its project folder; the popup names entries `Claude Code · project`,
   marks the session whose AI is waiting for a tab ("needs a tab") and pre-selects it. The NO_CONNECTION error names the
@@ -33,6 +89,29 @@ project uses [Semantic Versioning](https://semver.org).
 
 - `browser_type` no longer echoes the typed text (reports the length only).
 - A timeout on a state-changing action is reported as an UNCERTAIN outcome with a verify-before-retry hint.
+
+### Fixed (from a 3-account Google Ads audit, 2026-11-21)
+
+- **Navigation no longer ends on the old page's `pushState`.** A `navigate` that starts a new document waits for that
+  document's load event; only same-document navigations end on `navigatedWithinDocument`, and back/forward only on the
+  event for the target entry. `wait_for` right after a navigate no longer "finds" text on the previous page.
+- **Reads settle after actions.** A snapshot, find or extract within 3 s of a click, type, key, scroll or navigation
+  first waits until the DOM is quiet for 250 ms (at most 1.5 s), so half-rendered grids and the previous view are not
+  returned. Idle reads cost nothing extra.
+- **Clicks check what is under the pointer.** A ref click waits up to 1.5 s while its target is covered (loading
+  overlay, layout shift), re-measuring each time, then fails naming the covering element instead of clicking the
+  wrong thing or nothing.
+- **`browser_click_text`** keeps looking for 1.5 s (menus animating in, also inside a batch) and searches same-origin
+  iframes; when nothing matches it says how many cross-origin frames it could not search.
+- **Snapshots and `browser_find` include same-origin iframes**, grafted under their iframe node, so side panels drawn
+  in a frame get refs.
+- **`browser_find` falls back to the full tree** when the interactive one has no match, so `role: "row"` finds grid
+  rows (and text finds reach named containers).
+- **`browser_snapshot {diff:true}` keeps one baseline per mode**: interactive snapshots after actions and `find` calls
+  no longer erase it ("No earlier snapshot to compare with").
+- **`browser_extract {kind:"tables"}` reads ARIA grids** (`role=grid/treegrid/table` built from divs) as well as `<table>`.
+- Google Ads guide: direct URLs that work (`/aw/conversions/all`, `/aw/datamanager`), ones that 404, and notes on
+  keeping the account query string, iframe side panels and the loading screen.
 
 ## [1.0.0] - 2026-10-19
 

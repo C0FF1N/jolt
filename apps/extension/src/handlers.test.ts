@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { AXNode } from "./aria";
-import { type Cdp, createHandlers } from "./handlers";
+import { type Cdp, HIT_TEST, VIEWPORT_AFTER_FRAME, createHandlers, extractExpression, findTextExpression, pickHeaders, settleExpression } from "./handlers";
 
 const v = (value: unknown) => ({ type: "x", value });
 
@@ -133,11 +133,40 @@ describe("extension handlers", () => {
 
   it("navigate only allows http(s) and about:blank", async () => {
     const { h } = make();
-    for (const bad of ["javascript:alert(1)", "data:text/html,x", "file:///C:/secret.txt", "chrome://settings", "about:srcdoc", " https://x"]) {
+    for (const bad of ["javascript:alert(1)", "file:///C:/secret.txt", "chrome://settings", "about:srcdoc", " https://x"]) {
       await expect(h.browser_navigate({ url: bad })).rejects.toThrow(/http\(s\) URL/);
     }
     await expect(h.browser_navigate({ url: "about:blank" })).resolves.toBeUndefined();
+    await expect(h.browser_navigate({ url: "data:text/html,x" })).resolves.toBeUndefined();
     await expect(h.browser_navigate({ url: "https://example.com" })).resolves.toBeUndefined();
+  });
+
+  it("drag presses, moves in steps, and always releases", async () => {
+    const { h, calls } = make();
+    await h.browser_drag({ points: [{ x: 5, y: 5 }, { x: 50, y: 5 }, { x: 50, y: 50 }] });
+    const types = calls.filter((c) => c.method === "Input.dispatchMouseEvent").map((c) => (c.params as any).type);
+    expect(types.filter((t) => t === "mousePressed").length).toBe(1);
+    expect(types.filter((t) => t === "mouseMoved").length).toBeGreaterThan(10);
+    expect(types[types.length - 1]).toBe("mouseReleased");
+    await expect(h.browser_drag({ points: [{ x: 1, y: 1 }] })).rejects.toThrow(/2 to/);
+  });
+
+  it("drag offsets are relative to the element's top-left", async () => {
+    const { h, calls } = make();
+    await h.browser_snapshot({});
+    await h.browser_drag({ points: [{ ref: "e1", x: 3, y: 4 }, { x: 20, y: 20 }] });
+    const press = calls.find((c) => (c.params as any)?.type === "mousePressed")!.params as any;
+    expect([press.x, press.y]).toEqual([3, 4]);
+  });
+
+  it("click_ex double-clicks with the right button and modifiers", async () => {
+    const { h, calls } = make();
+    await h.browser_snapshot({});
+    await h.browser_click_ex({ ref: "e1", button: "right", double: true, modifiers: ["Shift", "Alt"] });
+    const presses = calls.filter((c) => (c.params as any)?.type === "mousePressed").map((c) => c.params as any);
+    expect(presses.map((p) => p.clickCount)).toEqual([1, 2]);
+    expect(presses[0]).toMatchObject({ button: "right", modifiers: 9 });
+    await expect(h.browser_click_ex({ ref: "e1", modifiers: ["Hyper"] })).rejects.toThrow(/Unknown modifier/);
   });
 
   it("navigate does not hang when the load event never fires", async () => {
@@ -230,16 +259,127 @@ describe("extension handlers", () => {
     expect(calls.find((c) => c.method === "Input.dispatchKeyEvent")!.params).toMatchObject({ key: "Delete" });
   });
 
-  it("navigation waits on both the load and same-document events", async () => {
+  it("a same-document navigation ends on the same-document event", async () => {
     const seen: unknown[] = [];
     const f = fakeCdp();
-    f.cdp.once = (async (m: string | string[]) => {
+    f.cdp.once = ((m: string) => {
       seen.push(m);
-      return {};
+      // load never fires for a hash change; only the same-document event does
+      return m === "Page.loadEventFired" ? new Promise(() => undefined) : Promise.resolve({});
     }) as typeof f.cdp.once;
     const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
-    await h.browser_navigate({ url: "https://example.com/#x" });
-    expect(seen[0]).toEqual(["Page.loadEventFired", "Page.navigatedWithinDocument"]);
+    await h.browser_navigate({ url: "https://example.com/#x" }); // fake Page.navigate: no loaderId
+    expect(seen).toEqual(["Page.loadEventFired", "Page.navigatedWithinDocument"]);
+  });
+
+  it("a new document waits for its load, not for a pushState on the old page", async () => {
+    let loadFired = false;
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, unknown>) =>
+      m === "Page.navigate" ? { frameId: "f", loaderId: "L1" } : send(m, p)) as typeof f.cdp.send;
+    f.cdp.once = ((m: string) =>
+      m === "Page.loadEventFired"
+        ? new Promise((r) => setTimeout(() => { loadFired = true; r({}); }, 30))
+        : Promise.resolve({ url: "https://old.example/?x=1" })) as typeof f.cdp.once;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_navigate({ url: "https://example.com/" });
+    expect(loadFired).toBe(true);
+  });
+
+  it("history navigation only accepts the same-document event for the target entry", async () => {
+    let matcher: ((p: any) => boolean) | undefined;
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, unknown>) =>
+      m === "Page.getNavigationHistory"
+        ? { currentIndex: 1, entries: [{ id: 5, url: "https://a/#one" }, { id: 6, url: "https://a/#two" }] }
+        : send(m, p)) as typeof f.cdp.send;
+    f.cdp.once = ((m: string, _t: number, match?: (p: any) => boolean) => {
+      if (m === "Page.navigatedWithinDocument") matcher = match;
+      return Promise.resolve({});
+    }) as typeof f.cdp.once;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_go_back({});
+    expect(matcher?.({ url: "https://a/#one" })).toBe(true);
+    expect(matcher?.({ url: "https://a/?stray=1" })).toBe(false);
+  });
+
+  it("click waits while the target is covered, then fails naming the cover", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, any>) =>
+      m === "Runtime.callFunctionOn" && Array.isArray(p?.arguments) && p.arguments.length >= 2
+        ? { result: { value: '<div.loading> "Loading"' } }
+        : send(m, p)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
+    await h.browser_snapshot({});
+    await expect(h.browser_click({ ref: "e2" })).rejects.toThrow(/covered by <div.loading>/);
+    expect(f.calls.some((c) => c.method === "Input.dispatchMouseEvent")).toBe(false);
+  }, 5_000);
+
+  it("click_text keeps looking while a menu animates in", async () => {
+    let tries = 0;
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, any>) => {
+      if (m === "Runtime.evaluate" && String(p?.expression).includes("const want")) {
+        tries++;
+        return { result: { value: tries < 3 ? { count: 0, blocked: 0 } : { x: 4, y: 4, count: 1, blocked: 0 } } };
+      }
+      return send(m, p);
+    }) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
+    await expect(h.browser_click_text({ text: "50", exact: true })).resolves.toEqual({ matches: 1 });
+    expect(tries).toBe(3);
+  });
+
+  it("click_text names cross-origin frames when nothing matches", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, any>) =>
+      m === "Runtime.evaluate" && String(p?.expression).includes("const want")
+        ? { result: { value: { count: 0, blocked: 2 } } }
+        : send(m, p)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
+    await expect(h.browser_click_text({ text: "View 1 issue" })).rejects.toThrow(/2 cross-origin frame/);
+  }, 5_000);
+
+  it("a read right after an action settles first; an idle read does not", async () => {
+    const { h, calls } = make();
+    const settles = () => calls.filter((c) => c.method === "Runtime.evaluate" && String(c.params?.expression).includes("MutationObserver")).length;
+    await h.browser_snapshot({});
+    expect(settles()).toBe(0);
+    await h.browser_press_key({ key: "Escape" });
+    await h.browser_snapshot({});
+    expect(settles()).toBe(1);
+    await h.browser_snapshot({});
+    expect(settles()).toBe(1); // already settled
+  });
+
+  it("grafts same-origin iframe content under its <iframe> node", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, any>) => {
+      if (m === "Accessibility.getFullAXTree" && p?.frameId === "child") {
+        return { nodes: [
+          { nodeId: "1", role: v("RootWebArea"), name: v("Panel"), childIds: ["2"] },
+          { nodeId: "2", parentId: "1", role: v("button"), name: v("View 1 issue"), backendDOMNodeId: 90 },
+        ] };
+      }
+      if (m === "Accessibility.getFullAXTree") {
+        return { nodes: [
+          { nodeId: "1", role: v("RootWebArea"), name: v("T"), childIds: ["2"] },
+          { nodeId: "2", parentId: "1", role: v("Iframe"), backendDOMNodeId: 50 },
+        ] };
+      }
+      if (m === "Page.getFrameTree") return { frameTree: { frame: { id: "main" }, childFrames: [{ frame: { id: "child" } }] } };
+      if (m === "DOM.getFrameOwner") return { backendNodeId: 50 };
+      return send(m, p);
+    }) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    const yaml = (await h.browser_snapshot({})) as string;
+    expect(yaml).toMatch(/Iframe[\s\S]*button "View 1 issue" \[ref=e\d+\]/);
   });
 
   it("interactive snapshot keeps controls and drops static structure", async () => {
@@ -269,5 +409,202 @@ describe("extension handlers", () => {
     // e2 (button "Go") was backendNodeId 12, e1 (textbox) was 11, which is now gone.
     await expect(h.browser_hover({ ref: "e1" })).rejects.toThrow(/no longer on the page|no element/);
     await expect(h.browser_hover({ ref: "e2" })).resolves.toBeUndefined();
+  });
+});
+
+describe("field-note fixes (ported from the installed Jolt)", () => {
+  it("click_text clicks the centre the page script reports", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send.bind(f.cdp);
+    f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
+      method === "Runtime.evaluate" && String(params?.expression).includes("const want")
+        ? { result: { value: { x: 40, y: 60, count: 2 } } }
+        : send(method, params)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    const r = (await h.browser_click_text({ text: "example.org" })) as { matches: number };
+    expect(r.matches).toBe(2);
+    const press = f.calls.find((c) => c.method === "Input.dispatchMouseEvent" && c.params!.type === "mousePressed");
+    expect(press!.params).toMatchObject({ x: 40, y: 60 });
+  });
+
+  it("click_text explains when nothing visible matches", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send.bind(f.cdp);
+    f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
+      method === "Runtime.evaluate" ? { result: { value: { count: 0 } } } : send(method, params)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await expect(h.browser_click_text({ text: "Nope" })).rejects.toThrow(/No visible element/);
+  });
+
+  it("the text-finding page script is valid JavaScript", () => {
+    expect(() => new Function(`return ${findTextExpression('a "quoted" `thing`', true, 1)}`)).not.toThrow();
+  });
+
+  it("screenshot scales a wide high-DPI viewport down to maxWidth", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send.bind(f.cdp);
+    f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
+      method === "Runtime.evaluate"
+        ? { result: { value: { w: 1920, h: 1000, dpr: 2 } } }
+        : method === "Page.captureScreenshot"
+          ? (f.calls.push({ method, params }), { data: "png" })
+          : send(method, params)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_screenshot({ maxWidth: 1280 });
+    const shot = f.calls.find((c) => c.method === "Page.captureScreenshot")!;
+    expect((shot.params!.clip as { scale: number }).scale).toBeCloseTo(1280 / 3840);
+  });
+
+  it("type falls back to focusing from script when DOM.focus is refused", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send.bind(f.cdp);
+    f.cdp.send = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "DOM.focus") throw new Error("Element is not focusable");
+      return send(method, params);
+    }) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_snapshot({});
+    await h.browser_type({ ref: "e2", text: "DELETE", submit: false });
+    expect(f.calls.some((c) => c.method === "Input.insertText")).toBe(true);
+  });
+
+  it("a ref whose node was detached by a re-render is re-found by role and name", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send.bind(f.cdp);
+    f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
+      method === "Runtime.callFunctionOn" && String(params?.functionDeclaration).includes("isConnected")
+        ? { result: { value: false } }
+        : send(method, params)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_snapshot({});
+    const before = f.calls.filter((c) => c.method === "Accessibility.getFullAXTree").length;
+    await h.browser_click({ ref: "e2" });
+    expect(f.calls.filter((c) => c.method === "Accessibility.getFullAXTree").length).toBe(before + 1);
+  });
+});
+
+describe("refs, frames, dialogs, pointer (2026-12 field notes)", () => {
+  it("an element keeps its ref across snapshots and a ref is never reused for another element", async () => {
+    const f = fakeCdp();
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    const a = (await h.browser_snapshot({})) as string;
+    const b = (await h.browser_snapshot({})) as string;
+    expect(b).toBe(a);
+    let n = 0;
+    const g = createHandlers({ cdp: f.cdp, consoleLog: () => [], nextRef: () => 100 + ++n });
+    expect(await g.browser_snapshot({})).toContain("[ref=e101]");
+    // A ref from the first handler set means nothing to the second (another tab): it fails, never retargets.
+    await expect(g.browser_click({ ref: "e2" })).rejects.toThrow(/Unknown element ref/);
+  });
+
+  it("grafts a cross-origin frame's tree and clicks its elements at the frame's offset", async () => {
+    const calls: { method: string; params?: Record<string, unknown>; sid?: string }[] = [];
+    const root = [
+      { nodeId: "1", role: v("RootWebArea"), name: v("Admin"), childIds: ["2"] },
+      { nodeId: "2", parentId: "1", role: v("Iframe"), name: v("app"), backendDOMNodeId: 50 },
+    ];
+    const frame = [
+      { nodeId: "1", role: v("RootWebArea"), name: v("App"), childIds: ["2"] },
+      { nodeId: "2", parentId: "1", role: v("button"), name: v("Add videos"), backendDOMNodeId: 7 },
+    ];
+    const cdp: Cdp = {
+      async send(method, params, sid) {
+        calls.push({ method, params, sid });
+        if (method === "Accessibility.getFullAXTree") return { nodes: structuredClone(sid ? frame : root) } as any;
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "top" } } } as any;
+        if (method === "DOM.getFrameOwner") return { backendNodeId: 50 } as any;
+        if (method === "DOM.getBoxModel")
+          return { model: { content: sid ? [0, 0, 10, 0, 10, 10, 0, 10] : [100, 200, 900, 200, 900, 700, 100, 700] } } as any;
+        if (method === "DOM.resolveNode") return { object: { objectId: `o${sid ?? ""}` } } as any;
+        if (method === "Runtime.callFunctionOn") return { result: { value: "" } } as any;
+        return {} as any;
+      },
+      once: () => Promise.resolve({}),
+      tab: async () => ({ url: "https://admin.shopify.com/", title: "Admin" }),
+      frames: () => [{ sessionId: "S1", frameId: "F1" }],
+    };
+    const h = createHandlers({ cdp, consoleLog: () => [], showCursor: () => false });
+    const yaml = (await h.browser_snapshot({})) as string;
+    const ref = /button "Add videos" \[ref=(e\d+)\]/.exec(yaml)?.[1];
+    expect(ref).toBeDefined();
+    await h.browser_click({ ref });
+    expect(calls.find((c) => c.method === "DOM.resolveNode")?.sid).toBe("S1");
+    expect(calls.find((c) => c.method === "Input.dispatchMouseEvent")!.params).toMatchObject({ x: 105, y: 205 });
+    expect(calls.find((c) => c.method === "Input.dispatchMouseEvent")!.sid).toBeUndefined();
+  });
+
+  it("an open dialog fails actions fast and browser_dialog answers it in its session", async () => {
+    const f = fakeCdp();
+    let open: { type: string; message: string; sessionId?: string } | undefined = { type: "beforeunload", message: "" };
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], dialog: () => open });
+    await expect(h.browser_snapshot({})).rejects.toThrow(/DIALOG_OPEN.*Leave site/);
+    await h.browser_dialog({ accept: true });
+    expect(f.calls.find((c) => c.method === "Page.handleJavaScriptDialog")!.params).toMatchObject({ accept: true });
+    open = undefined;
+    await expect(h.browser_dialog({ accept: true })).rejects.toThrow(/No dialog/);
+  });
+
+  it("a dialog that opens mid-action aborts the action instead of hanging", async () => {
+    const f = fakeCdp();
+    let fire: ((d: { type: string; message: string }) => void) | undefined;
+    f.cdp.send = (async () => new Promise(() => {})) as typeof f.cdp.send; // the frozen page never answers
+    const h = createHandlers({
+      cdp: f.cdp,
+      consoleLog: () => [],
+      onDialog: (cb) => ((fire = cb), () => (fire = undefined)),
+    });
+    const pending = h.browser_navigate({ url: "https://example.com/" });
+    await Promise.resolve();
+    fire!({ type: "confirm", message: "Discard changes?" });
+    await expect(pending).rejects.toThrow(/DIALOG_OPEN.*Discard changes/);
+    expect(fire).toBeUndefined();
+  });
+
+  it("screenshot clips at the scrolled viewport, and click_at maps screenshot pixels back to CSS pixels", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send.bind(f.cdp);
+    f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
+      method === "Runtime.evaluate" && String(params?.expression).includes("visualViewport")
+        ? { result: { value: { w: 1920, h: 1000, dpr: 2, x: 0, y: 400 } } }
+        : method === "Page.captureScreenshot"
+          ? (f.calls.push({ method, params }), { data: "png" })
+          : send(method, params)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
+    await h.browser_screenshot({ maxWidth: 1280 });
+    expect(f.calls.find((c) => c.method === "Page.captureScreenshot")!.params!.clip).toMatchObject({ x: 0, y: 400, width: 1920 });
+    await expect(h.browser_click_at({ x: 640, y: 100 })).resolves.toEqual({ x: 960, y: 150 });
+    expect(f.calls.find((c) => c.method === "Input.dispatchMouseEvent")!.params).toMatchObject({ x: 960, y: 150 });
+  });
+
+  it("response headers drop cookies and credentials; bodies of sign-in requests are refused", async () => {
+    expect(pickHeaders({ "Set-Cookie": "a=1", Authorization: "Bearer x", "Cache-Control": "max-age=60", "X-Api-Key": "k" }))
+      .toEqual({ "cache-control": "max-age=60", "x-api-key": "***" });
+    const f = fakeCdp();
+    const log = [
+      { id: "1.1", method: "POST", url: "https://x.com/oauth/token", type: "Fetch", timestamp: 1 },
+      { id: "1.2", method: "GET", url: "https://x.com/api/widgets", type: "Fetch", timestamp: 2 },
+    ];
+    f.cdp.send = (async () => ({ body: '{"a":1}', base64Encoded: false })) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], networkLog: () => log });
+    await expect(h.browser_get_response({ requestId: "1.1" })).rejects.toThrow(/not returned/);
+    await expect(h.browser_get_response({ requestId: "1.2" })).resolves.toMatchObject({ body: '{"a":1}', truncated: false });
+    await expect(h.browser_get_response({ requestId: "9" })).rejects.toThrow(/No request/);
+  });
+});
+
+describe("page scripts", () => {
+  it("every generated page script is valid JavaScript", () => {
+    const scripts = [
+      extractExpression("tables"),
+      extractExpression("tables", "#main"),
+      extractExpression("links"),
+      extractExpression("jsonld"),
+      extractExpression("text", ".card"),
+      VIEWPORT_AFTER_FRAME,
+      findTextExpression('a "quoted" text', true, 1),
+      settleExpression(250, 1500),
+      `(${HIT_TEST})`,
+    ];
+    for (const s of scripts) expect(() => new Function(`return ${s};`)).not.toThrow();
   });
 });

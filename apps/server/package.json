@@ -1,6 +1,6 @@
 {
   "name": "jolt-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Jolt MCP server: lets Claude Code, VS Code and other MCP clients drive one browser tab you choose, through the Jolt Chrome extension.",
   "keywords": [
     "mcp",

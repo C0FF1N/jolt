@@ -48,6 +48,37 @@ const MODIFIERS: Record<string, { bit: number; key: string; code: string; vk: nu
   shift: { bit: 8, key: "Shift", code: "ShiftLeft", vk: 16 },
 };
 
+// Punctuation by its US-layout key (DOM code, Windows VK_OEM_*). Using charCodeAt for these
+// collided with control keys: "." is 46 = VK_DELETE and "-" is 45 = VK_INSERT, so they typed
+// nothing. Shifted characters share their base key.
+const PUNCT: Record<string, { code: string; vk: number }> = Object.fromEntries(
+  (
+    [
+      [".>", "Period", 190],
+      [",<", "Comma", 188],
+      ["-_", "Minus", 189],
+      ["=+", "Equal", 187],
+      [";:", "Semicolon", 186],
+      ["/?", "Slash", 191],
+      ["`~", "Backquote", 192],
+      ["[{", "BracketLeft", 219],
+      ["]}", "BracketRight", 221],
+      ["\\|", "Backslash", 220],
+      ["'\"", "Quote", 222],
+      ["1!", "Digit1", 49],
+      ["2@", "Digit2", 50],
+      ["3#", "Digit3", 51],
+      ["4$", "Digit4", 52],
+      ["5%", "Digit5", 53],
+      ["6^", "Digit6", 54],
+      ["7&", "Digit7", 55],
+      ["8*", "Digit8", 56],
+      ["9(", "Digit9", 57],
+      ["0)", "Digit0", 48],
+    ] as const
+  ).flatMap(([chars, code, vk]) => [...chars].map((c) => [c, { code, vk }])),
+);
+
 function single(name: string): KeyEventSpec {
   const canonical = NAMED[name] ? name : NAMED_LOWER.get(name.toLowerCase());
   const named = canonical ? NAMED[canonical] : name === " " ? NAMED.Space : undefined;
@@ -64,14 +95,12 @@ function single(name: string): KeyEventSpec {
   }
   if ([...name].length === 1) {
     const upper = name.toUpperCase();
-    const isLetter = /^[A-Za-z]$/.test(name);
-    const isDigit = /^[0-9]$/.test(name);
-    return {
-      key: name,
-      code: isLetter ? `Key${upper}` : isDigit ? `Digit${name}` : "",
-      windowsVirtualKeyCode: isLetter || isDigit ? upper.charCodeAt(0) : name.charCodeAt(0),
-      text: name,
-    };
+    if (/^[A-Za-z]$/.test(name)) {
+      return { key: name, code: `Key${upper}`, windowsVirtualKeyCode: upper.charCodeAt(0), text: name };
+    }
+    const punct = PUNCT[name];
+    // Anything else (é, ₹, emoji) goes as text only: VK 0 cannot collide with a control key.
+    return { key: name, code: punct?.code ?? "", windowsVirtualKeyCode: punct?.vk ?? 0, text: name };
   }
   throw new Error(
     `Unsupported key "${name}". Use a single character, F1-F12, one of: ${Object.keys(NAMED)

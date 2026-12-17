@@ -2,10 +2,10 @@
   "manifest_version": 3,
   "name": "Jolt: AI browser control (MCP)",
   "short_name": "Jolt",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Let Claude Code, VS Code and other MCP clients drive one browser tab you choose. Visible, self-healing, and local-only.",
   "homepage_url": "https://github.com/C0FF1N/jolt",
-  "minimum_chrome_version": "120",
+  "minimum_chrome_version": "125",
   "permissions": ["debugger", "tabs", "storage", "alarms"],
   "host_permissions": ["http://127.0.0.1/*"],
   "icons": {
