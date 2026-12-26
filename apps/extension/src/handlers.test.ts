@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { AXNode } from "./aria";
-import { type Cdp, HIT_TEST, VIEWPORT_AFTER_FRAME, createHandlers, extractExpression, findTextExpression, pickHeaders, settleExpression } from "./handlers";
+import { type Cdp, HIT_TEST, PREPARE_TYPING, SET_PICKER_VALUE, VIEWPORT_AFTER_FRAME, WATCH_SCROLL, createHandlers, extractExpression, findTextExpression, pickHeaders, scrollFallback, settleExpression } from "./handlers";
 
 const v = (value: unknown) => ({ type: "x", value });
 
@@ -98,7 +98,7 @@ describe("extension handlers", () => {
     }) as typeof f.cdp.send;
     const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
     await h.browser_snapshot({});
-    await expect(h.browser_click({ ref: "e2" })).resolves.toBeUndefined();
+    await expect(h.browser_click({ ref: "e2" })).resolves.toEqual({});
     expect(f.calls.filter((c) => c.method === "Input.dispatchMouseEvent")).toHaveLength(3);
   });
 
@@ -331,7 +331,7 @@ describe("extension handlers", () => {
     }) as typeof f.cdp.send;
     const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
     await expect(h.browser_click_text({ text: "50", exact: true })).resolves.toEqual({ matches: 1 });
-    expect(tries).toBe(3);
+    expect(tries).toBe(4); // found on the 3rd look, and still in the same place on the 4th
   });
 
   it("click_text names cross-origin frames when nothing matches", async () => {
@@ -440,19 +440,20 @@ describe("field-note fixes (ported from the installed Jolt)", () => {
     expect(() => new Function(`return ${findTextExpression('a "quoted" `thing`', true, 1)}`)).not.toThrow();
   });
 
-  it("screenshot scales a wide high-DPI viewport down to maxWidth", async () => {
+  it("screenshot shrinks a wide high-DPI picture to maxWidth, never by clipping", async () => {
     const f = fakeCdp();
     const send = f.cdp.send.bind(f.cdp);
     f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
       method === "Runtime.evaluate"
-        ? { result: { value: { w: 1920, h: 1000, dpr: 2 } } }
+        ? { result: { value: { w: 1920, painted: true } } }
         : method === "Page.captureScreenshot"
-          ? (f.calls.push({ method, params }), { data: "png" })
+          ? (f.calls.push({ method, params }), { data: png(3840) })
           : send(method, params)) as typeof f.cdp.send;
-    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
-    await h.browser_screenshot({ maxWidth: 1280 });
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], resizePng: async (_d, w) => `resized to ${w}` });
+    await expect(h.browser_screenshot({ maxWidth: 1280 })).resolves.toBe("resized to 1280");
+    await expect(h.browser_screenshot({ maxWidth: 4000 })).resolves.toBe(png(3840));
     const shot = f.calls.find((c) => c.method === "Page.captureScreenshot")!;
-    expect((shot.params!.clip as { scale: number }).scale).toBeCloseTo(1280 / 3840);
+    expect(shot.params!.clip).toBeUndefined(); // a clip captures the wrong area on scrolled or zoomed pages
   });
 
   it("type falls back to focusing from script when DOM.focus is refused", async () => {
@@ -560,20 +561,63 @@ describe("refs, frames, dialogs, pointer (2026-12 field notes)", () => {
     expect(fire).toBeUndefined();
   });
 
-  it("screenshot clips at the scrolled viewport, and click_at maps screenshot pixels back to CSS pixels", async () => {
+  it("click_at maps screenshot pixels back to CSS pixels, also when the image was shown smaller", async () => {
     const f = fakeCdp();
     const send = f.cdp.send.bind(f.cdp);
     f.cdp.send = (async (method: string, params?: Record<string, unknown>) =>
-      method === "Runtime.evaluate" && String(params?.expression).includes("visualViewport")
-        ? { result: { value: { w: 1920, h: 1000, dpr: 2, x: 0, y: 400 } } }
+      method === "Runtime.evaluate" && String(params?.expression).includes("requestAnimationFrame")
+        ? { result: { value: { w: 1920, painted: true } } }
         : method === "Page.captureScreenshot"
-          ? (f.calls.push({ method, params }), { data: "png" })
+          ? { data: png(3840) }
           : send(method, params)) as typeof f.cdp.send;
-    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false, resizePng: async () => "small" });
     await h.browser_screenshot({ maxWidth: 1280 });
-    expect(f.calls.find((c) => c.method === "Page.captureScreenshot")!.params!.clip).toMatchObject({ x: 0, y: 400, width: 1920 });
     await expect(h.browser_click_at({ x: 640, y: 100 })).resolves.toEqual({ x: 960, y: 150 });
     expect(f.calls.find((c) => c.method === "Input.dispatchMouseEvent")!.params).toMatchObject({ x: 960, y: 150 });
+    await h.browser_screenshot({ maxWidth: 0 });
+    await expect(h.browser_click_at({ x: 200, y: 100 })).resolves.toEqual({ x: 100, y: 50 });
+    await expect(h.browser_click_at({ x: 200, y: 100, imageWidth: 960 })).resolves.toEqual({ x: 400, y: 200 });
+  });
+
+  it("an unpainted window is brought to the front before the screenshot", async () => {
+    const f = fakeCdp();
+    let front = 0;
+    f.cdp.send = (async (method: string) =>
+      method === "Page.captureScreenshot" ? { data: png(800) } : { result: { value: { w: 800, painted: front > 0 } } }) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], bringToFront: async () => void front++ });
+    await h.browser_screenshot({});
+    await h.browser_screenshot({});
+    expect(front).toBe(1);
+  });
+
+  it("a stalled mouse move brings the window forward and retries; an unconfirmed click says so", async () => {
+    for (const recovers of [true, false]) {
+      const f = fakeCdp();
+      const send = f.cdp.send;
+      let front = false;
+      const sent: string[] = [];
+      f.cdp.send = ((m: string, p?: Record<string, any>) => {
+        if (m !== "Input.dispatchMouseEvent") return send(m, p);
+        sent.push(p!.type);
+        return front && recovers ? Promise.resolve({}) : new Promise(() => undefined);
+      }) as typeof f.cdp.send;
+      const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false, bringToFront: async () => void (front = true) });
+      await expect(h.browser_click_at({ x: 1, y: 1 })).resolves.toEqual({ x: 1, y: 1, ...(recovers ? {} : { slow: true }) });
+      expect(sent).toEqual(["mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"]);
+    }
+  }, 15_000);
+
+  it("an upload Chrome refuses names the setting to turn on", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = (async (m: string, p?: Record<string, any>) => {
+      if (m === "DOM.setFileInputFiles") throw new Error('{"code":-32000,"message":"Not allowed"}');
+      if (String(p?.functionDeclaration).includes("'file'")) return { result: { value: true } };
+      return send(m, p);
+    }) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [] });
+    await h.browser_snapshot({});
+    await expect(h.browser_upload_file({ ref: "e2", paths: ["/a"] })).rejects.toThrow(/Allow access to file URLs/);
   });
 
   it("response headers drop cookies and credentials; bodies of sign-in requests are refused", async () => {
@@ -592,6 +636,14 @@ describe("refs, frames, dialogs, pointer (2026-12 field notes)", () => {
   });
 });
 
+/** Just enough PNG for its header to be read. */
+function png(width: number): string {
+  const b = new Uint8Array(24);
+  b.set([0x89, 0x50, 0x4e, 0x47]);
+  new DataView(b.buffer).setUint32(16, width);
+  return btoa(String.fromCharCode(...b));
+}
+
 describe("page scripts", () => {
   it("every generated page script is valid JavaScript", () => {
     const scripts = [
@@ -604,6 +656,11 @@ describe("page scripts", () => {
       findTextExpression('a "quoted" text', true, 1),
       settleExpression(250, 1500),
       `(${HIT_TEST})`,
+      `(${SET_PICKER_VALUE})`,
+      `(${PREPARE_TYPING})`,
+      WATCH_SCROLL,
+      scrollFallback(0, -100),
+      extractExpression("media"),
     ];
     for (const s of scripts) expect(() => new Function(`return ${s};`)).not.toThrow();
   });

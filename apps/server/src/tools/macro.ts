@@ -17,13 +17,13 @@ const MAX_MACROS = 100;
 const MAX_STEPS = 30;
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const VAR_RE = /\{\{([A-Za-z0-9_]{1,40})\}\}/g;
-const NEEDS_ELEMENT = new Set(["click", "hover", "type", "select_option", "upload_file"]);
+export const NEEDS_ELEMENT = new Set(["click", "hover", "type", "select_option", "upload_file"]);
 
 /** A recorded step. click/hover/type/select_option/upload_file name their target with `find` (role and/or text), not a ref. */
 export type MacroStep = Record<string, unknown> & { action: string; find?: { role?: string; text?: string } };
 export type MacroFile = Record<string, MacroStep[]>;
 
-const FindSchema = z.object({ role: z.string().max(40).optional(), text: z.string().max(200).optional() });
+export const FindSchema = z.object({ role: z.string().max(40).optional(), text: z.string().max(200).optional() });
 const StepShape = z.object({ action: z.string(), find: FindSchema.optional() }).passthrough();
 
 export const macroFile = () =>
@@ -89,7 +89,7 @@ export function substitute<T>(value: T, vars: Record<string, string>): T {
 }
 
 /** Turn `find` into a live ref by looking at the page as it is right now. */
-async function resolveFind(context: Context, step: MacroStep): Promise<MacroStep> {
+export async function resolveFind(context: Context, step: MacroStep, op = "browser_macro"): Promise<MacroStep> {
   if (!step.find) return step;
   const { role, text } = step.find;
   const [line] = await findLines(context, role, text, 1);
@@ -98,8 +98,10 @@ async function resolveFind(context: Context, step: MacroStep): Promise<MacroStep
     throw new BrowserMcpError(
       "INVALID_ARGUMENT",
       `No element found for ${JSON.stringify(step.find)} at step "${step.action}".`,
-      "browser_macro",
-      "The page may differ from when the macro was recorded; take a snapshot and re-record it.",
+      op,
+      op === "browser_macro"
+        ? "The page may differ from when the macro was recorded; take a snapshot and re-record it."
+        : "Take a snapshot to see what is on the page.",
     );
   }
   const { find: _find, ...rest } = step;

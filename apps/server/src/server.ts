@@ -58,7 +58,7 @@ function resultBytes(result: ToolResult): number {
 
 export async function createServerWithTools(options: Options): Promise<Server> {
   const { name, version, tools, resources } = options;
-  const hub = new Hub();
+  const hub = new Hub(version);
   const server = new Server(
     { name, version },
     {
@@ -149,13 +149,19 @@ export async function createServerWithTools(options: Options): Promise<Server> {
         };
       }
 
+      const { profile, ...args } = (request.params.arguments ?? {}) as Record<string, unknown>;
+      const context = hub.pick(typeof profile === "string" ? profile : undefined);
       let result: ToolResult;
       try {
-        const { profile, ...args } = (request.params.arguments ?? {}) as Record<string, unknown>;
-        result = await tool.handle(hub.pick(typeof profile === "string" ? profile : undefined), args);
+        result = await tool.handle(context, args);
       } catch (error) {
         result = errorResult(error);
       }
+      const notes = context.takeNotices().map((n) => `Note: ${n}`);
+      if (result.isError && context.outdated && result.content.some((c) => c.type === "text" && c.text.includes("UNSUPPORTED"))) {
+        notes.push(`Outdated Jolt: ${context.outdated}.`);
+      }
+      if (notes.length) result = { ...result, content: [...result.content, { type: "text", text: notes.join("\n") }] };
       trace("mcp.completed", {
         tool: toolName,
         durationMs: Math.round((now() - startedAt) * 100) / 100,

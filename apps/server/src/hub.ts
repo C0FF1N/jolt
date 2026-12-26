@@ -23,7 +23,7 @@ export class Hub {
   /** This session as the popup lists it, e.g. "my-project :9472 · K7QX". */
   identity = "";
 
-  constructor() {
+  constructor(private readonly version = "") {
     this.first = this.make();
   }
 
@@ -31,6 +31,7 @@ export class Hub {
     const c = new Context(this.activity, failure);
     c.hub = this;
     c.identity = this.identity;
+    c.serverVersion = this.version;
     c.tag = () => (this.contexts.size > 1 ? c.profile.name : "");
     return c;
   }

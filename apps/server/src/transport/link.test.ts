@@ -1,6 +1,7 @@
 import { WebSocket, WebSocketServer } from "ws";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { Context } from "@/context";
 import { BrowserMcpError } from "@/errors";
 import { pairingMac } from "@/pairing";
 import { ExtensionLink } from "@/transport/link";
@@ -227,5 +228,30 @@ describe("pairing", () => {
     clientSide.send(JSON.stringify({ type: "auth", payload: { nonce: "x".repeat(16), mac: "00" } }));
     await new Promise((r) => setTimeout(r, 80));
     expect(link.isOpen).toBe(false);
+  });
+});
+
+describe("version and notices (1.2.0)", () => {
+  it("knows the extension's version, and that one sending none is outdated", async () => {
+    const ctx = new Context();
+    ctx.serverVersion = "1.10.0";
+    ctx.attach(link);
+    const hello = async (version?: string) => {
+      clientSide.send(JSON.stringify({ type: "hello", payload: { protocolVersion: 2, version, capabilities: [] } }));
+      await new Promise((r) => setTimeout(r, 30));
+    };
+    await hello();
+    expect(ctx.outdated).toMatch(/older than 1\.2\.0/);
+    await hello("1.9.0");
+    expect(ctx.outdated).toMatch(/extension 1\.9\.0/);
+    await hello("1.10.0");
+    expect(ctx.outdated).toBeUndefined();
+  });
+
+  it("hands out a notice once, and the reply still resolves", async () => {
+    answer(() => ({ result: "ok", notice: "the tab closed" }));
+    await expect(link.send("getUrl", undefined)).resolves.toBe("ok");
+    expect(link.takeNotices()).toEqual(["the tab closed"]);
+    expect(link.takeNotices()).toEqual([]);
   });
 });

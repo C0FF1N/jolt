@@ -22,6 +22,11 @@ const CONNECT_GRACE_MS = (() => {
 
 const WANT_WINDOW_MS = 120_000;
 
+/** Numeric comparison of dotted versions ("1.10.0" is newer than "1.9.0"). */
+export function olderThan(a: string, b: string): boolean {
+  return a.localeCompare(b, "en", { numeric: true }) < 0;
+}
+
 /** Message types that only read page state and may overlap with each other. */
 const READ_ONLY = new Set<string>([
   "getUrl",
@@ -140,6 +145,26 @@ export class Context {
     for (const wake of [...this.attachWaiters]) wake();
     return this._link;
   }
+
+  /** Notices the extension attached to its replies since the last call. */
+  takeNotices(): string[] {
+    return this._link?.takeNotices() ?? [];
+  }
+
+  /** Set when this profile runs an older extension than the server: features then differ per profile. */
+  get outdated(): string | undefined {
+    if (!this.hasWs() || !this.serverVersion) return undefined;
+    const v = this._link?.extensionVersion;
+    if (v && !olderThan(v, this.serverVersion)) return undefined;
+    return `extension ${v ?? "older than 1.2.0"}, server ${this.serverVersion}: update Jolt in this profile (chrome://extensions > Update, or Reload if unpacked), then press Connect`;
+  }
+
+  get extensionVersion(): string | undefined {
+    return this._link?.extensionVersion;
+  }
+
+  /** Set by the hub; compared with the extension's version. */
+  serverVersion = "";
 
   hasWs(): boolean {
     return !!this._link?.isOpen;

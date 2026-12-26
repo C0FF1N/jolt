@@ -5,6 +5,34 @@ project uses [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+### Added
+
+- **`browser_viewport { width, height, mobile?, deviceScaleFactor?, reset? }`**: show the tab at a phone or tablet size to
+  check responsive layouts; screenshots then have that size.
+- `browser_extract { kind: "media" }`: address, type and size of every image, video and audio.
+- `browser_get_network { urlOf: "<id>" }`: the whole URL of one request (the list cuts long ones; secrets stay masked).
+- `browser_batch`: steps can name their target with `find: { role?, text? }`, looked up when the step runs, so a batch can go
+  on after a navigation. `wait` also takes `ms`.
+- `browser_click_at { imageWidth }`: for screenshots shown smaller than they were sent.
+- `browser_profiles` shows each profile's extension version and flags an outdated one; "unsupported" errors do too.
+
+### Fixed
+
+- Screenshots of zoomed or scrolled pages were blank, black or showed the wrong part. The page is now always captured as it is
+  on screen and shrunk afterwards. A covered or minimised window, which Chrome stops drawing, is brought to the front first.
+- Clicks lost while Chrome held back input for a covered window: the window is brought forward and the click sent then. A click
+  Chrome never confirmed is reported with a warning instead of a plain "Clicked".
+- Clicks wait until the target stops moving (smooth-scroll sites), and move it out from under a sticky header or footer.
+- `browser_click_text` no longer reports success for an option that is outside its list's visible part or covered.
+- `browser_type` fills date, time, month, week, colour and range fields; refuses to type when another field holds the focus; and
+  empty text no longer deletes a character in editors such as Google Docs.
+- `browser_scroll` works on pages that swallow the mouse wheel, scrolls the right distance on zoomed pages, and says when nothing moved.
+- When the tab closes itself (lookup and sign-in popups) Jolt returns to the tab it came from, and it re-attaches when Chrome
+  lets go of a tab during a cross-site sign-in, instead of dropping the connection.
+- A refused upload names the setting to turn on ("Allow access to file URLs") instead of "Not allowed".
+
 ## [1.1.0] - 2026-12-17
 
 Fixes from the 2026-12-16/17 field notes in `update.md` (Shopify admin, embedded apps, theme editor).

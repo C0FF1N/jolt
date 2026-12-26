@@ -40,7 +40,7 @@ function setupExitWatchdog(server: Server) {
 
 const commonTools: Tool[] = [common.pressKey, common.drag, common.scroll, common.wait, common.waitFor];
 
-const customTools: Tool[] = [custom.getConsoleLogs, custom.getNetwork, custom.tabs, custom.dialog, custom.extract, custom.savePdf, custom.screenshot];
+const customTools: Tool[] = [custom.getConsoleLogs, custom.getNetwork, custom.tabs, custom.dialog, custom.extract, custom.savePdf, custom.screenshot, custom.viewport];
 
 const snapshotTools: Tool[] = [
   common.navigate(true),
@@ -70,7 +70,7 @@ const snapshotTools: Tool[] = [
 const PROFILES: Record<string, string[]> = {
   core: ["browser_navigate", "browser_go_back", "browser_go_forward", "browser_snapshot", "browser_find", "browser_click", "browser_click_text", "browser_type", "browser_press_key", "browser_scroll", "browser_wait_for", "browser_dialog", "browser_batch", "browser_profiles", "browser_guide"],
   forms: ["browser_tabs", "browser_macro", "browser_select_option", "browser_upload_file", "browser_hover", "browser_drag", "browser_click_at"],
-  diagnostics: ["browser_screenshot", "browser_extract", "browser_save_pdf", "browser_get_console_logs", "browser_get_network", "browser_wait"],
+  diagnostics: ["browser_screenshot", "browser_viewport", "browser_extract", "browser_save_pdf", "browser_get_console_logs", "browser_get_network", "browser_wait"],
 };
 
 export function selectTools(all: Tool[], spec = env("TOOLS")): Tool[] {

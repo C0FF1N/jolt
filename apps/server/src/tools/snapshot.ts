@@ -154,12 +154,13 @@ const ClickAtTool = z.object({
     button: z.enum(["left", "right", "middle"]).optional().describe("Default left."),
     double: z.boolean().optional().describe("Double-click."),
     modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).max(4).optional().describe("Keys held during the click."),
+    imageWidth: z.number().int().min(1).max(20000).optional().describe("Width of the screenshot as you see it, if it was shown to you smaller than its real size (large maxWidth: 0 images are); x and y are then read at that scale."),
   }),
 });
 
 export const clickAt: Tool = defineActionTool(
   ClickAtTool,
-  (a) => ({ action: "click_at", x: a.x, y: a.y, button: a.button, double: a.double, modifiers: a.modifiers }),
+  (a) => ({ action: "click_at", x: a.x, y: a.y, button: a.button, double: a.double, modifiers: a.modifiers, imageWidth: a.imageWidth }),
   "status+snapshot",
   false,
 );

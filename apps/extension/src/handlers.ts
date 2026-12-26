@@ -53,6 +53,8 @@ export type NetEntry = {
   headers?: Record<string, string>;
   method: string;
   url: string;
+  /** The whole URL (secrets masked), only when `url` was cut; read with browser_get_response {urlOnly}. */
+  fullUrl?: string;
   type: string;
   status?: number;
   failed?: string;
@@ -62,9 +64,10 @@ export type NetEntry = {
 
 const SECRET_PARAM = /token|key|secret|passw|auth|session|sig|code|jwt/i;
 const MAX_URL = 300;
+export const MAX_FULL_URL = 8_000;
 
 /** Mask values of token-looking query params, then clamp: a logged URL must not leak a credential. */
-export function sanitizeUrl(raw: string): string {
+export function sanitizeUrl(raw: string, max = MAX_URL): string {
   let out = raw;
   try {
     const u = new URL(raw);
@@ -73,10 +76,10 @@ export function sanitizeUrl(raw: string): string {
   } catch {
     /* not a URL (data:, blob:): fall through to clamping */
   }
-  return out.length > MAX_URL ? `${out.slice(0, MAX_URL)}…` : out;
+  return out.length > max ? `${out.slice(0, max)}…` : out;
 }
 
-export type ExtractKind = "tables" | "links" | "jsonld" | "text";
+export type ExtractKind = "tables" | "links" | "jsonld" | "text" | "media";
 const MAX_TEXT_MATCHES = 50;
 const MAX_TEXT = 2_000;
 const MAX_EXTRACT_ROWS = 200;
@@ -117,6 +120,11 @@ export function extractExpression(kind: ExtractKind, selector?: string): string 
       return out;
     })()`,
     links: `[...root.querySelectorAll('a[href]')].slice(0, ${MAX_EXTRACT_ROWS}).map((a) => ({ text: cap(a.innerText || a.getAttribute('aria-label')), href: a.href }))`,
+    media: `[...root.querySelectorAll('img,video,audio,source')].map((m) => ({
+      tag: m.tagName.toLowerCase(), src: m.currentSrc || m.src || (m.srcset || '').trim().split(/\\s+/)[0] || '',
+      ...(m.poster ? { poster: m.poster } : {}), ...(m.type ? { type: m.type } : {}), ...(m.alt ? { alt: cap(m.alt) } : {}),
+      ...(m.videoWidth || m.naturalWidth ? { width: m.videoWidth || m.naturalWidth, height: m.videoHeight || m.naturalHeight } : {}),
+    })).filter((m) => m.src && !m.src.startsWith('data:')).slice(0, ${MAX_EXTRACT_ROWS})`,
     jsonld: `[...root.querySelectorAll('script[type="application/ld+json"]')].slice(0, 20).map((s) => { try { return JSON.parse(s.textContent); } catch { return null; } }).filter(Boolean)`,
   };
   return `(() => { ${cap} const root = ${root}; if (!root) return { error: 'selector matched nothing' }; return { data: ${bodies[kind as Exclude<ExtractKind, "text">]} }; })()`;
@@ -167,6 +175,10 @@ export type HandlerDeps = {
   /** The open JavaScript dialog, if any, and a subscription to dialogs opening. */
   dialog?: () => DialogInfo | undefined;
   onDialog?: (cb: (d: DialogInfo) => void) => () => void;
+  /** Bring the tab's window to the front (Chrome stops painting and stalls input in covered windows). */
+  bringToFront?: () => Promise<void>;
+  /** Shrink a PNG (base64) to `width` pixels; returns base64. Without it screenshots stay full size. */
+  resizePng?: (data: string, width: number) => Promise<string>;
   /** Ref counter shared across tabs, so a ref from another tab never names an element here. */
   nextRef?: () => number;
 };
@@ -187,12 +199,15 @@ const HIT_WAIT_MS = 1_500;
 /** How long click_text keeps looking for text that is not on screen yet (menus animating in). */
 const CLICK_TEXT_WAIT_MS = 1_500;
 const POLL_MS = 120;
+/** A target must stay put this long before it is clicked (smooth scrolling, layout shift). */
+const STILL_MS = 50;
+const MAX_VIEWPORT = 8_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Actions after which the next read settles first (see settle()). */
 const PAGE_CHANGING = [
   "browser_navigate", "browser_go_back", "browser_go_forward", "browser_click", "browser_click_text",
   "browser_click_ex", "browser_drag", "browser_type", "browser_select_option", "browser_upload_file",
-  "browser_scroll", "browser_press_key",
+  "browser_scroll", "browser_press_key", "browser_click_at", "browser_viewport",
 ];
 const MODIFIER_BITS: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 const MOUSE_BUTTONS: Record<string, number> = { left: 1, right: 2, middle: 4 };
@@ -217,7 +232,7 @@ const MAX_REFS = 50_000;
 
 export function createHandlers({
   cdp, consoleLog, networkLog = () => [], approve = async () => false, tabs, limits, showCursor = () => true,
-  dialog = () => undefined, onDialog, nextRef,
+  dialog = () => undefined, onDialog, nextRef, bringToFront = async () => undefined, resizePng,
 }: HandlerDeps) {
   /**
    * ref -> element. Refs are stable: an element keeps its ref across snapshots, and a ref number is
@@ -542,7 +557,7 @@ export function createHandlers({
    * also delays the matching release and turns a click into a long press. Wait at most
    * MOUSE_ACK_MS for the reply; the event is already queued in order either way.
    */
-  async function mouse(type: string, x: number, y: number, extra: Payload = {}) {
+  async function mouse(type: string, x: number, y: number, extra: Payload = {}): Promise<boolean> {
     const sent = cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "none", ...extra });
     sent.catch(() => undefined); // a late failure must not become an unhandled rejection
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -550,10 +565,21 @@ export function createHandlers({
       timer = setTimeout(() => r("slow"), MOUSE_ACK_MS);
     });
     try {
-      await Promise.race([sent, slow]);
+      return (await Promise.race([sent, slow])) !== "slow";
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Move to a point about to be clicked. Chrome stalls input for a window that is fully covered (another
+   * profile's window came to the front) and the click after it is lost, so when the move is not
+   * acknowledged, bring the window forward and move again before pressing.
+   */
+  async function moveTo(x: number, y: number, modifiers = 0): Promise<boolean> {
+    if (await mouse("mouseMoved", x, y, { modifiers })) return true;
+    await bringToFront().catch(() => undefined);
+    return mouse("mouseMoved", x, y, { modifiers });
   }
 
   /**
@@ -565,8 +591,17 @@ export function createHandlers({
   async function clickPoint(ref: string): Promise<{ x: number; y: number }> {
     const el = await resolve(ref);
     const end = Date.now() + HIT_WAIT_MS;
+    let recentred = false;
     for (;;) {
-      const p = await center(el.backendNodeId);
+      let p = await center(el.backendNodeId);
+      // Smooth-scroll sites are still gliding the element into view: wait until it stops moving.
+      for (;;) {
+        await sleep(STILL_MS);
+        const q = await center(el.backendNodeId);
+        const still = Math.abs(q.x - p.x) < 1 && Math.abs(q.y - p.y) < 1;
+        p = q;
+        if (still || Date.now() >= end) break;
+      }
       // Inside a cross-origin frame the hit test runs in the frame, in the frame's own pixels.
       const off = el.sid ? await frameOffset(el.sid).catch(() => undefined) : { x: 0, y: 0 };
       const r = off
@@ -578,6 +613,14 @@ export function createHandlers({
         : undefined;
       const cover = typeof r?.result?.value === "string" ? r.result.value : ""; // "" = clear, or cannot tell
       if (!cover) return p;
+      if (!recentred) {
+        // Often a sticky header or footer: "in view" for Chrome, but underneath the bar.
+        recentred = true;
+        await callOn(el, {
+          functionDeclaration: "function(){ this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }",
+        }).catch(() => undefined);
+        continue;
+      }
       if (Date.now() >= end) {
         throw new Error(
           `The element is covered by ${cover} at its centre (the page may still be loading, or a dialog or overlay is on top). Wait for the page or close the overlay, then take a new snapshot.`,
@@ -587,24 +630,20 @@ export function createHandlers({
     }
   }
 
-  async function pressAt(x: number, y: number, button: string, double: boolean, mask: number) {
+  /** `slow: true` in the result: Chrome never confirmed part of the click, so it may not have landed. */
+  async function pressAt(x: number, y: number, button = "left", double = false, mask = 0): Promise<{ slow?: true }> {
     drawCursor("click", x, y);
-    await mouse("mouseMoved", x, y, { modifiers: mask });
+    let ok = await moveTo(x, y, mask);
     for (let n = 1; n <= (double ? 2 : 1); n++) {
-      await mouse("mousePressed", x, y, { button, buttons: MOUSE_BUTTONS[button], clickCount: n, modifiers: mask });
-      await mouse("mouseReleased", x, y, { button, buttons: 0, clickCount: n, modifiers: mask });
+      ok = (await mouse("mousePressed", x, y, { button, buttons: MOUSE_BUTTONS[button], clickCount: n, modifiers: mask })) && ok;
+      ok = (await mouse("mouseReleased", x, y, { button, buttons: 0, clickCount: n, modifiers: mask })) && ok;
     }
+    return ok ? {} : { slow: true };
   }
 
   /** Screenshot pixels per CSS pixel of the last screenshot, so browser_click_at can map back. */
   let shotScale: number | undefined;
-
-  async function clickAt(x: number, y: number) {
-    drawCursor("click", x, y);
-    await mouse("mouseMoved", x, y);
-    await mouse("mousePressed", x, y, { button: "left", clickCount: 1 });
-    await mouse("mouseReleased", x, y, { button: "left", clickCount: 1 });
-  }
+  let shotWidth: number | undefined;
 
   /**
    * `sameDocUrl`: the only URL whose same-document event may end the wait (history navigation).
@@ -660,6 +699,18 @@ export function createHandlers({
     }
   }
 
+  /** Chrome refuses files with a bare "Not allowed" unless the user gave the extension file access. */
+  async function setFiles(files: string[], backendNodeId: number, sid?: string) {
+    try {
+      await cdp.send("DOM.setFileInputFiles", { files, backendNodeId }, sid);
+    } catch (e) {
+      if (!/not allowed/i.test(e instanceof Error ? e.message : String(e))) throw e;
+      throw new Error(
+        'FILE_ACCESS_OFF: Chrome blocked the upload. Ask the user to open chrome://extensions in this Chrome profile > Jolt > Details, turn on "Allow access to file URLs" (if it is already on, turn it off and on), then press Connect in the Jolt popup again.',
+      );
+    }
+  }
+
   const handlers: Record<string, (p: Payload) => Promise<unknown>> = {
     getUrl: async () => (await cdp.tab()).url,
     getTitle: async () => (await cdp.tab()).title,
@@ -680,7 +731,7 @@ export function createHandlers({
 
     browser_click: async ({ ref }) => {
       const { x, y } = await clickPoint(ref);
-      await clickAt(x, y);
+      return pressAt(x, y);
     },
     // Click a visible element by its text: reaches options of custom dropdowns that the
     // accessibility snapshot does not show (portals, popups), items with no ref yet, and
@@ -688,7 +739,7 @@ export function createHandlers({
     browser_click_text: async ({ text, exact, nth }) => {
       if (typeof text !== "string" || text.trim() === "") throw new Error("`text` must be a non-empty string.");
       const index = Math.max(0, Math.floor(Number(nth) || 0));
-      type Hit = { x?: number; y?: number; count: number; blocked?: number };
+      type Hit = { x?: number; y?: number; count: number; blocked?: number; cover?: string };
       // A menu opened by the previous action may still be animating in: keep looking briefly.
       const end = Date.now() + CLICK_TEXT_WAIT_MS;
       let hit: Hit | undefined;
@@ -708,16 +759,21 @@ export function createHandlers({
           if (!v) continue;
           if (v.x !== undefined && v.y !== undefined) {
             const off = await frameOffset(f.sessionId, true);
-            return { x: v.x + off.x, y: v.y + off.y, count: total + v.count };
+            return { ...v, x: v.x + off.x, y: v.y + off.y, count: total + v.count };
           }
           total += v.count;
         }
         return { count: total, blocked: frames.length ? 0 : top.blocked };
       };
+      let last: Hit | undefined;
       for (;;) {
         hit = await search();
-        if ((hit && hit.x !== undefined && hit.y !== undefined) || Date.now() >= end) break;
-        await sleep(POLL_MS);
+        // Click only a match that has stopped moving and has nothing on top of it.
+        const found = hit?.x !== undefined && hit.y !== undefined;
+        const still = found && last?.x !== undefined && Math.abs(hit!.x! - last.x) < 1 && Math.abs(hit!.y! - last.y!) < 1;
+        if ((still && !hit!.cover) || Date.now() >= end) break;
+        last = hit;
+        await sleep(found && !hit!.cover ? STILL_MS : POLL_MS);
       }
       if (!hit || hit.x === undefined || hit.y === undefined) {
         const frames = hit?.blocked
@@ -729,25 +785,28 @@ export function createHandlers({
             : `No visible element with text "${text}". Open the menu first, or take a screenshot to check the wording.${frames}`,
         );
       }
-      await clickAt(hit.x, hit.y);
-      return { matches: hit.count };
+      if (hit.cover) {
+        throw new Error(`Found "${text}" but it cannot be clicked: ${hit.cover}. Scroll its list or close what is on top, then retry.`);
+      }
+      return { matches: hit.count, ...(await pressAt(hit.x, hit.y)) };
     },
     // Right/middle click, double click and modifier-held clicks (context menus, Shift/Alt/Ctrl gestures).
     browser_click_ex: async ({ ref, button = "left", double = false, modifiers }) => {
       if (!(button in MOUSE_BUTTONS)) throw new Error('`button` must be "left", "right" or "middle".');
       const mask = modifierMask(modifiers);
       const { x, y } = await clickPoint(ref);
-      await pressAt(x, y, button, double === true, mask);
+      return pressAt(x, y, button, double === true, mask);
     },
     // Click a point seen in the last screenshot: the way in when neither a ref nor text reaches it.
-    browser_click_at: async ({ x, y, button = "left", double = false, modifiers }) => {
+    browser_click_at: async ({ x, y, button = "left", double = false, modifiers, imageWidth }) => {
       if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) throw new Error("`x` and `y` must be non-negative numbers.");
       if (!(button in MOUSE_BUTTONS)) throw new Error('`button` must be "left", "right" or "middle".');
-      const f = shotScale ?? 1; // screenshot pixels per CSS pixel
+      // `imageWidth`: the image was shown to the model smaller than Jolt sent it, so scale from that.
+      const f = (shotScale ?? 1) * (imageWidth > 0 && shotWidth ? imageWidth / shotWidth : 1);
       const cx = x / f;
       const cy = y / f;
-      await pressAt(cx, cy, button, double === true, modifierMask(modifiers));
-      return { x: Math.round(cx), y: Math.round(cy) };
+      const done = await pressAt(cx, cy, button, double === true, modifierMask(modifiers));
+      return { x: Math.round(cx), y: Math.round(cy), ...done };
     },
     browser_dialog: async ({ accept, promptText }) => {
       const d = dialog();
@@ -759,9 +818,10 @@ export function createHandlers({
       );
       return d;
     },
-    browser_get_response: async ({ requestId }) => {
+    browser_get_response: async ({ requestId, urlOnly }) => {
       const e = networkLog().find((n) => n.id === String(requestId));
       if (!e) throw new Error(`No request "${String(requestId)}" in the log. List requests with browser_get_network first.`);
+      if (urlOnly === true) return { url: e.fullUrl ?? e.url };
       if (SENSITIVE_URL.test(e.url)) throw new Error("Bodies of sign-in, token and session requests are not returned: they can hold credentials.");
       let r: { body: string; base64Encoded: boolean };
       try {
@@ -819,16 +879,35 @@ export function createHandlers({
         }).catch(() => undefined);
         if (r?.result?.value !== true) {
           const { x, y } = await center(backendNodeId);
-          await clickAt(x, y);
+          await pressAt(x, y);
         }
       }
-      // Replace existing content: select it, then insertText overwrites the selection.
-      await callOn(el, {
-        functionDeclaration: `function(){ if (typeof this.select === 'function') this.select();
-          else if (this.isContentEditable) { const s = getSelection(); s.selectAllChildren(this); } }`,
+      // Date, time, colour and range inputs ignore inserted text: set the value like a picker does.
+      const picked = await callOn<{ result?: { value?: { bad?: string } | null } }>(el, {
+        returnByValue: true,
+        arguments: [{ value: String(text ?? "") }],
+        functionDeclaration: SET_PICKER_VALUE,
       });
-      // insertText("") does not delete a selection; use Delete so empty text clears the field.
-      if (text === undefined || text === null || text === "") await pressKeyName("Delete");
+      if (picked?.result?.value?.bad) throw new Error(picked.result.value.bad);
+      if (picked?.result?.value?.bad === "") {
+        if (submit) await pressKeyName("Enter");
+        return;
+      }
+      // Replace existing content: select it, then insertText overwrites the selection. Text goes to
+      // whatever has focus, so first make sure that is this element and not another field.
+      const ready = await callOn<{ result?: { value?: { stray?: string; empty?: boolean } } }>(el, {
+        returnByValue: true,
+        functionDeclaration: PREPARE_TYPING,
+      });
+      const state = ready?.result?.value;
+      if (state?.stray) {
+        throw new Error(`Nothing was typed: the focus is on ${state.stray}, not on the requested field (it may be hidden or replaced). Take a new snapshot.`);
+      }
+      // insertText("") does not delete a selection; use Delete so empty text clears the field. With nothing
+      // to clear, only focus: in an editor that keeps its text elsewhere (Google Docs) Delete eats a character.
+      if (text === undefined || text === null || text === "") {
+        if (state?.empty !== true) await pressKeyName("Delete");
+      }
       else await cdp.send("Input.insertText", { text: String(text) });
       if (submit) await pressKeyName("Enter");
     },
@@ -873,7 +952,7 @@ export function createHandlers({
         functionDeclaration: `function(){ return this.tagName === 'INPUT' && this.type === 'file'; }`,
       });
       if (isFileInput.result.value) {
-        await cdp.send("DOM.setFileInputFiles", { files: paths, backendNodeId: loc(backendNodeId).id }, sid);
+        await setFiles(paths, loc(backendNodeId).id, sid);
         return;
       }
       // Not an <input type=file> (usually an "Upload" button): catch the chooser its click opens
@@ -884,17 +963,14 @@ export function createHandlers({
       await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, sid);
       try {
         const { x, y } = await center(backendNodeId);
-        drawCursor("click", x, y);
-        await mouse("mouseMoved", x, y);
-        await mouse("mousePressed", x, y, { button: "left", clickCount: 1 });
-        await mouse("mouseReleased", x, y, { button: "left", clickCount: 1 });
+        await pressAt(x, y);
         const chooser = (await opened.catch(() => undefined)) as { backendNodeId?: number } | undefined;
         if (chooser?.backendNodeId === undefined) {
           throw new Error(
             "Clicking that element did not open a file chooser. Pass the file input itself, or the button that opens it.",
           );
         }
-        await cdp.send("DOM.setFileInputFiles", { files: paths, backendNodeId: chooser.backendNodeId }, sid);
+        await setFiles(paths, chooser.backendNodeId, sid);
       } finally {
         await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }, sid).catch(() => undefined);
       }
@@ -908,7 +984,7 @@ export function createHandlers({
         throw new Error("Scroll needs a `direction` (up, down, left, right) or an element `ref`.");
       }
       const { cssVisualViewport: vp } = await cdp.send<{
-        cssVisualViewport: { clientWidth: number; clientHeight: number };
+        cssVisualViewport: { clientWidth: number; clientHeight: number; zoom?: number };
       }>("Page.getLayoutMetrics");
       // Wheel at the target (or viewport centre) so inner scroll containers, e.g. feeds, scroll too.
       const at = ref
@@ -918,10 +994,21 @@ export function createHandlers({
       const page = horizontal ? vp.clientWidth : vp.clientHeight;
       const amount = Math.round(pixels ?? page * SCROLL_PAGE_FRACTION);
       const sign = direction === "up" || direction === "left" ? -1 : 1;
-      await mouse("mouseWheel", at.x, at.y, {
-        deltaX: horizontal ? sign * amount : 0,
-        deltaY: horizontal ? 0 : sign * amount,
-      });
+      const dx = horizontal ? sign * amount : 0;
+      const dy = horizontal ? 0 : sign * amount;
+      const zoom = vp.zoom || 1; // wheel distance is in screen pixels: at 50% zoom, 100 of them are 200 page pixels
+      const wheel = () => mouse("mouseWheel", at.x, at.y, { deltaX: dx * zoom, deltaY: dy * zoom });
+      if (ref) {
+        await wheel();
+        return;
+      }
+      // Some smooth-scroll libraries swallow the wheel: if nothing scrolls, scroll the page from script.
+      await cdp.send("Runtime.evaluate", { expression: WATCH_SCROLL }).catch(() => undefined);
+      await wheel();
+      const r = await cdp
+        .send<{ result?: { value?: boolean } }>("Runtime.evaluate", { expression: scrollFallback(dx, dy), awaitPromise: true, returnByValue: true })
+        .catch(() => undefined);
+      return { moved: r?.result?.value !== false };
     },
     browser_press_key: async ({ key }) => pressKeyName(String(key)),
     browser_wait: async ({ time }) => {
@@ -959,34 +1046,59 @@ export function createHandlers({
       }
     },
     browser_screenshot: async ({ maxWidth }) => {
-      const limit = Number(maxWidth);
-      // Wait for a fresh frame first (a just-scrolled or background tab can hand back a stale one),
-      // and read where the viewport is: a clip is in page coordinates, so it must include the scroll.
-      const m = await cdp
-        .send<{ result?: { value?: { w: number; h: number; dpr: number; x: number; y: number } } }>("Runtime.evaluate", {
-          expression: VIEWPORT_AFTER_FRAME,
-          awaitPromise: true,
-          returnByValue: true,
-        })
-        .catch(() => undefined);
-      const v = m?.result?.value;
-      if (v && Number.isFinite(limit) && limit > 0 && v.w > 0 && v.h > 0 && v.w * v.dpr > limit) {
-        const scale = limit / (v.w * v.dpr);
-        const { data } = await cdp.send<{ data: string }>("Page.captureScreenshot", {
-          format: "png",
-          clip: { x: v.x, y: v.y, width: v.w, height: v.h, scale },
-        });
-        shotScale = scale * v.dpr;
-        return data;
+      await settle();
+      // Wait for a fresh frame first (a just-scrolled tab can hand back a stale one).
+      const frame = async () =>
+        (
+          await cdp
+            .send<{ result?: { value?: { w: number; painted?: boolean } } }>("Runtime.evaluate", {
+              expression: VIEWPORT_AFTER_FRAME,
+              awaitPromise: true,
+              returnByValue: true,
+            })
+            .catch(() => undefined)
+        )?.result?.value;
+      let v = await frame();
+      if (v?.painted === false) {
+        // Covered or minimised window: Chrome stopped drawing it, so the image would be old or blank.
+        await bringToFront().catch(() => undefined);
+        v = await frame();
       }
-      const { data } = await cdp.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
-      shotScale = v?.dpr ?? 1;
+      // Never pass a `clip` to scale: on a scrolled page Chrome then captures the wrong area (blank or
+      // shifted images). Capture the viewport as it is and shrink the picture instead.
+      let { data } = await cdp.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
+      let width = pngWidth(data);
+      const limit = Number(maxWidth);
+      if (resizePng && width && Number.isFinite(limit) && limit > 0 && width > limit) {
+        data = await resizePng(data, limit);
+        width = limit;
+      }
+      shotWidth = width;
+      shotScale = width && v && v.w > 0 ? width / v.w : 1;
       return data;
+    },
+    // Phone/tablet layouts: emulate a viewport size on this tab until reset (or until Jolt lets go of it).
+    browser_viewport: async ({ width, height, mobile, deviceScaleFactor, reset }) => {
+      if (reset === true) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+        await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+      } else {
+        const ok = (n: unknown) => Number.isInteger(n) && (n as number) >= 100 && (n as number) <= MAX_VIEWPORT;
+        if (!ok(width) || !ok(height)) throw new Error(`\`width\` and \`height\` must be whole numbers from 100 to ${MAX_VIEWPORT}.`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width, height, mobile: mobile === true, deviceScaleFactor: Number(deviceScaleFactor) || 0, // 0 = keep the screen's
+        });
+        await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: mobile === true }); // (hover: none), (pointer: coarse)
+      }
+      const r = await cdp.send<{ result?: { value?: unknown } }>("Runtime.evaluate", {
+        expression: "({ width: innerWidth, height: innerHeight })", returnByValue: true,
+      });
+      return r.result?.value;
     },
     browser_get_console_logs: async () => consoleLog(),
     browser_extract: async (p: Payload) => {
       const kind = p.kind as ExtractKind;
-      if (!["tables", "links", "jsonld", "text"].includes(kind)) throw new Error(`Unknown extract kind "${String(p.kind)}"`);
+      if (!["tables", "links", "jsonld", "text", "media"].includes(kind)) throw new Error(`Unknown extract kind "${String(p.kind)}"`);
       const selector = typeof p.selector === "string" && p.selector ? p.selector.slice(0, 200) : undefined;
       await settle();
       const res = await cdp.send<{ result?: { value?: { data?: unknown; error?: string } }; exceptionDetails?: unknown }>(
@@ -1032,7 +1144,7 @@ export function createHandlers({
         type: typeof p.type === "string" ? p.type : undefined,
         failedOnly: p.failedOnly === true,
         limit: typeof p.limit === "number" ? p.limit : undefined,
-      }),
+      }).map(({ fullUrl: _full, ...row }) => row),
   };
 
   async function history(delta: -1 | 1) {
@@ -1083,18 +1195,89 @@ export function createHandlers({
   return handlers;
 }
 
-/** Page script: the visible viewport (CSS px, page coordinates) once a new frame has been drawn. */
+/** Page script: the visible viewport's width (CSS px) once a new frame has been drawn; `painted` false = none was. */
 export const VIEWPORT_AFTER_FRAME = `new Promise((resolve) => {
-  const done = () => {
-    const vv = window.visualViewport;
-    resolve({
-      w: vv ? vv.width : innerWidth, h: vv ? vv.height : innerHeight, dpr: devicePixelRatio || 1,
-      x: vv ? vv.pageLeft : scrollX, y: vv ? vv.pageTop : scrollY,
-    });
-  };
-  requestAnimationFrame(() => requestAnimationFrame(done));
-  setTimeout(done, 300); // hidden tabs never run animation frames
+  const done = (painted) => resolve({ w: innerWidth, painted });
+  requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+  setTimeout(() => done(false), 500); // covered, minimised and hidden windows run no animation frames
 })`;
+
+/** Width of a base64 PNG, from its header (bytes 16-19); undefined when it is not one. */
+export function pngWidth(b64: string | undefined): number | undefined {
+  try {
+    const head = atob((b64 ?? "").slice(0, 32));
+    if (head.slice(1, 4) !== "PNG") return undefined;
+    return [16, 17, 18, 19].reduce((n, i) => n * 256 + head.charCodeAt(i), 0) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Page script: note whether anything scrolls from now on (read by scrollFallback). */
+export const WATCH_SCROLL = `(() => {
+  const w = { moved: false };
+  w.on = () => { w.moved = true; };
+  document.addEventListener('scroll', w.on, { capture: true, passive: true });
+  window.__joltScroll = w;
+})()`;
+
+/**
+ * Page script: true when something scrolled since WATCH_SCROLL. After 300 ms without any scroll it moves
+ * the page itself and reports whether that worked (false = already at the end, or not scrollable).
+ */
+export const scrollFallback = (dx: number, dy: number) => `new Promise((resolve) => {
+  const w = window.__joltScroll;
+  delete window.__joltScroll;
+  if (!w) return resolve(true);
+  const finish = (v) => { document.removeEventListener('scroll', w.on, { capture: true }); resolve(v); };
+  const until = Date.now() + 300;
+  const look = () => {
+    if (w.moved) return finish(true);
+    if (Date.now() < until) return setTimeout(look, 30);
+    const x = scrollX, y = scrollY;
+    window.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' });
+    finish(scrollX !== x || scrollY !== y);
+  };
+  look();
+})`;
+
+/**
+ * Runs on a type target: null when text can simply be typed; otherwise the value was set directly and
+ * `bad` is "" (done) or says what format the field needs.
+ */
+export const SET_PICKER_VALUE = `function(text) {
+  const formats = { date: 'YYYY-MM-DD', time: 'HH:MM', 'datetime-local': 'YYYY-MM-DDTHH:MM', month: 'YYYY-MM', week: 'YYYY-Www', color: '#rrggbb', range: 'a number' };
+  if (this.tagName !== 'INPUT' || !Object.hasOwn(formats, this.type)) return null;
+  if (this.disabled || this.readOnly) return { bad: 'This field is disabled or read-only.' };
+  const old = this.value;
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  set.call(this, text);
+  // Chrome blanks a date it cannot parse, and replaces a bad colour or number with a default.
+  const same = this.type === 'range' ? Number(this.value) === Number(text) : this.type === 'color' ? this.value === text.toLowerCase() : text === '' || this.value !== '';
+  if (!same) { set.call(this, old); return { bad: 'This is a ' + this.type + ' field: pass the text as ' + formats[this.type] + (this.type === 'range' ? ' within its min, max and step' : '') + '.' }; }
+  this.dispatchEvent(new Event('input', { bubbles: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return { bad: '' };
+}`;
+
+/**
+ * Runs on a focused type target: selects its content. `stray` names another field that holds the focus
+ * instead (typing would go there); `empty` = there is nothing to clear.
+ */
+export const PREPARE_TYPING = `function() {
+  const root = this.getRootNode();
+  const active = root.activeElement;
+  // An element around the target only counts when it is the editor the target is part of (not <body>).
+  if (active !== this && !this.contains(active) && !(active && active.isContentEditable && active.contains(this))) {
+    return { stray: active ? '<' + active.tagName.toLowerCase() + '> "' + (active.getAttribute('aria-label') || active.id || '') + '"' : 'nothing' };
+  }
+  if (typeof this.select === 'function') { this.select(); return { empty: this.value === '' }; }
+  if (this.isContentEditable) {
+    this.ownerDocument.getSelection().selectAllChildren(this);
+    return { empty: this.textContent.replace(/[\\s\\u200b\\ufeff]/g, '') === '' && !this.querySelector('img,video,table,hr') };
+  }
+  return {};
+}`;
 
 /** Page script: resolves once the DOM has had no mutations for `quietMs`, or after `maxMs`. */
 export function settleExpression(quietMs: number, maxMs: number): string {
@@ -1185,20 +1368,41 @@ export function findTextExpression(text: string, exact: boolean, nth: number): s
     const pick = ranked[${Math.max(0, Math.floor(nth))}];
     if (!pick) return { count: ranked.length, blocked };
     const target = closest(pick.el, pref) || pick.el;
-    target.scrollIntoView({ block: 'center', inline: 'center' });
+    // 'instant': with CSS smooth scrolling the element would still be moving when it is clicked.
+    target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const r = target.getBoundingClientRect();
     let x = r.left + r.width / 2, y = r.top + r.height / 2;
+    // Is the point really this element? Outside the viewport nothing is hit; an option scrolled out of its
+    // list, or a target under a sticky bar, belongs to another layer than what is hit there.
+    const tdoc = target.ownerDocument;
+    let hit = tdoc.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint(x, y) && hit.shadowRoot.elementFromPoint(x, y) !== hit) hit = hit.shadowRoot.elementFromPoint(x, y);
+    const layer = (el) => {
+      for (let n = el; n; n = up(n)) {
+        if (n.nodeType !== 1) continue;
+        if (n.matches('[role=listbox],[role=menu],[role=dialog],[popover],dialog')) return n;
+        const pos = tdoc.defaultView.getComputedStyle(n).position;
+        if (pos === 'fixed' || pos === 'sticky') return n;
+      }
+      return null;
+    };
+    let cover = '';
+    if (!hit) cover = 'it is outside the visible area';
+    else if (!within(target, hit) && !within(hit, target) && layer(hit) !== layer(target)) {
+      cover = 'it is covered by <' + hit.tagName.toLowerCase() + '> "' + norm(hit.innerText).slice(0, 40) + '"';
+    }
     // Inside an iframe: add each frame's offset to reach top-level viewport coordinates.
     for (let w = target.ownerDocument.defaultView; w && w.frameElement; w = w.parent) {
       const fr = w.frameElement.getBoundingClientRect();
       x += fr.left + w.frameElement.clientLeft;
       y += fr.top + w.frameElement.clientTop;
     }
-    return { x, y, count: ranked.length, blocked };
+    return { x, y, count: ranked.length, blocked, cover };
   })()`;
 }
 
 export const CAPABILITIES = [
   "snapshotBundle", "waitFor", "scroll", "snapshotMode", "upload", "network", "extract", "pdf", "approval", "tabs", "drag",
   "pointer", "clickText", "screenshotScale", "frames", "dialog", "clickAt", "netBodies", "extractText",
+  "viewport", "netFullUrl", "extractMedia", "clickAtImageWidth",
 ] as const;

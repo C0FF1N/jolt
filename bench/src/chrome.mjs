@@ -56,7 +56,8 @@ class CdpClient {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function launchChrome({ extensionDir, debugPort = 19222, headless = true }) {
+// The port differs per process, so several suites can run at once without driving each other's browser.
+export async function launchChrome({ extensionDir, debugPort = 20_000 + (process.pid % 20_000), headless = true }) {
   const exe = findChromium();
   if (!exe) throw new Error("No Playwright Chromium found (set JOLT_BENCH_CHROME).");
   const profile = mkdtempSync(path.join(os.tmpdir(), "bmcp-bench-"));

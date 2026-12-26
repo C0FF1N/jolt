@@ -1,7 +1,7 @@
 import { cursorExpression } from "./cursor";
 import {
   CAPABILITIES, type Cdp, type ConsoleEntry, type DialogInfo, type FrameSession, type NetEntry, type TabRow, type TabsApi,
-  createHandlers, pickHeaders, sanitizeUrl,
+  MAX_FULL_URL, createHandlers, pickHeaders, sanitizeUrl,
 } from "./handlers";
 import {
   ARMED_MAX_MS,
@@ -160,11 +160,44 @@ async function tabRow(id: number): Promise<TabRow> {
   return { id, title: (t.title ?? "").slice(0, 120), url: (t.url ?? "").slice(0, 200), current: id === tabId };
 }
 
+/** The tab the AI was on before each tab it moved to: where to go back when a popup closes itself. */
+const cameFrom = new Map<number, number>();
+/** Settles when the link has moved off a closed tab, or is back on one Chrome let go of; requests wait for it. */
+let recovering: Promise<void> = Promise.resolve();
+/** Said to the AI with its next result (the tab changed under it). */
+let notice: string | undefined;
+
+/** Chrome stops painting, and holds back input for, a window that is minimised or fully covered. */
+async function bringToFront(): Promise<void> {
+  if (tabId === undefined) return;
+  const t = await chrome.tabs.update(tabId, { active: true });
+  if (!t) return;
+  const w = await chrome.windows.get(t.windowId);
+  await chrome.windows.update(t.windowId, { focused: true, ...(w.state === "minimized" ? { state: "normal" as const } : {}) });
+  await new Promise((r) => setTimeout(r, 200)); // let it draw
+}
+
+/** Shrink a screenshot here, so it is captured exactly like a full-size one (see browser_screenshot). */
+async function resizePng(data: string, width: number): Promise<string> {
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const full = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+  const canvas = new OffscreenCanvas(width, Math.max(1, Math.round((full.height * width) / full.width)));
+  const g = canvas.getContext("2d")!;
+  g.imageSmoothingQuality = "high";
+  g.drawImage(full, 0, 0, canvas.width, canvas.height);
+  full.close();
+  const out = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
 /** Move the debugger and the AI's attention to another owned tab (refs and logs do not carry over). */
 async function retarget(newId: number): Promise<void> {
   const old = tabId;
   await releaseTab();
   tabId = newId;
+  if (old !== undefined && old !== newId) cameFrom.set(newId, old);
   openDialog = undefined;
   consoleBuf.length = 0;
   pageUrl = undefined;
@@ -335,11 +368,13 @@ function clearNetwork() {
 /** Track requests from Network.* events; only the fields a debugging agent needs, URLs sanitised. */
 function onNetworkEvent(method: string, p: any) {
   if (method === "Network.requestWillBeSent") {
+    const raw = String(p.request?.url ?? "");
     const entry = {
       id: String(p.requestId),
       t0: Number(p.timestamp) || 0,
       method: String(p.request?.method ?? "GET"),
-      url: sanitizeUrl(String(p.request?.url ?? "")),
+      url: sanitizeUrl(raw),
+      fullUrl: raw.length > sanitizeUrl(raw).length ? sanitizeUrl(raw, MAX_FULL_URL) : undefined,
       type: String(p.type ?? "Other"),
       timestamp: Date.now(),
     };
@@ -372,6 +407,8 @@ const newHandlers = () =>
       return () => dialogSubs.delete(cb);
     },
     nextRef: () => ++refSeq,
+    bringToFront,
+    resizePng,
   });
 /** Shared by every tab's handlers: a ref number is never reused within this worker's life. */
 let refSeq = 0;
@@ -411,11 +448,49 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
 });
 
-// The user dismissed Chrome's debugging banner (or took the tab over with DevTools): a deliberate stop.
-chrome.debugger.onDetach.addListener((source) => {
+/**
+ * Chrome let go of the driven tab without the user asking: it closed (a lookup or sign-in popup that
+ * closes itself), or its page was swapped during a cross-site sign-in. Stay linked: go back to the tab
+ * the AI came from, or attach again. Only when neither works is the link dropped.
+ */
+async function recoverTab(id: number): Promise<void> {
+  if (tabId !== id || !wanted) return;
+  try {
+    // Chrome reports the detach a moment before a closing tab is gone, so look again before giving up.
+    for (let i = 0; ; i++) {
+      const open = await chrome.tabs.get(id).catch(() => undefined);
+      if (!open) break;
+      try {
+        await withTimeout(prepareTab(id), ATTACH_TIMEOUT_MS, "The tab did not respond to the debugger.");
+        notice = `Chrome detached from the tab for a moment; Jolt reconnected to it (${hostOf(open.url) ?? "page"}).`;
+        return;
+      } catch (e) {
+        if (i >= 5) throw e;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    if (id === homeTab) throw new Error("the connected tab was closed"); // closing it is how a user stops
+    ownedTabs.delete(id);
+    const back = [cameFrom.get(id), homeTab].find((t) => t !== undefined && ownedTabs.has(t));
+    if (back === undefined) throw new Error("no tab to go back to");
+    tabId = undefined; // nothing left to detach from
+    await retarget(back);
+    notice = `The tab you were on closed itself; Jolt is back on tab ${back}. Take a new snapshot.`;
+  } catch {
+    tabId ??= id;
+    await disconnectNow();
+  }
+}
+function startRecovery(id: number) {
+  recovering = serial(() => recoverTab(id)).catch(() => undefined);
+}
+
+chrome.debugger.onDetach.addListener((source, reason) => {
   const id = source.tabId;
-  if (id !== tabId || !attachedByUs) return;
+  if (id === undefined || id !== tabId || !attachedByUs) return;
   attachedByUs = false;
+  if (reason !== "canceled_by_user") return startRecovery(id);
+  // The user dismissed Chrome's debugging banner: a deliberate stop.
   // Re-check inside the queue: by the time it runs the user may have moved on to another tab.
   void serial(async () => {
     if (tabId === id) await disconnectNow();
@@ -443,11 +518,8 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 chrome.tabs.onRemoved.addListener((id) => {
   ownedTabs.delete(id);
-  if (id === tabId) {
-    void serial(async () => {
-      if (tabId === id) await disconnectNow();
-    });
-  }
+  if (id === tabId) startRecovery(id);
+  else cameFrom.delete(id);
 });
 
 function saveSession(): Promise<void> {
@@ -515,7 +587,8 @@ async function releaseTab() {
 
 function respond(socket: WebSocket, id: string, body: { result?: unknown; error?: string }) {
   if (socket.readyState !== WebSocket.OPEN) return;
-  socket.send(JSON.stringify({ type: "messageResponse", payload: { requestId: id, ...body } }));
+  socket.send(JSON.stringify({ type: "messageResponse", payload: { requestId: id, ...body, notice } }));
+  notice = undefined;
 }
 
 async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
@@ -545,13 +618,13 @@ async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
     return;
   }
   if (typeof msg.type !== "string") return;
-  const handler = Object.hasOwn(handlers, msg.type) ? handlers[msg.type] : undefined;
-  if (!handler) {
+  if (!Object.hasOwn(handlers, msg.type)) {
     respond(socket, msg.id, { error: `Unsupported message type "${msg.type}"` });
     return;
   }
   try {
     await ready; // requests can arrive before the debugger is attached
+    await recovering; // ... or while moving off a tab that just closed
   } catch (e) {
     respond(socket, msg.id, { error: errText(e) });
     return;
@@ -559,8 +632,9 @@ async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
   const payload = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : {};
   if (/^browser_(click|press_key)/.test(msg.type)) lastActionAt = Date.now();
   try {
-    respond(socket, msg.id, { result: await handler(payload) });
+    respond(socket, msg.id, { result: await handlers[msg.type](payload) });
   } catch (e) {
+    await recovering; // the action may have closed its own tab: say where Jolt is now along with the error
     // Chrome refuses automation on its own pages (Chrome Web Store, chrome://) even while attached;
     // say so instead of passing on a bare protocol error the AI would keep retrying.
     const url = tabId === undefined ? undefined : await chrome.tabs.get(tabId).then((t) => t.url).catch(() => undefined);
@@ -605,7 +679,7 @@ let profileName = "";
 
 function helloFrame(): string {
   const profile = profileId ? { id: profileId, name: profileName || `Profile ${profileId.slice(0, 4)}` } : undefined;
-  return JSON.stringify({ type: "hello", payload: { protocolVersion: PROTOCOL_VERSION, capabilities: [...CAPABILITIES], profile } });
+  return JSON.stringify({ type: "hello", payload: { protocolVersion: PROTOCOL_VERSION, version: chrome.runtime.getManifest().version, capabilities: [...CAPABILITIES], profile } });
 }
 
 function openSocket(port: number): Promise<WebSocket> {
@@ -843,6 +917,8 @@ async function disconnectNow() {
   await releaseTab();
   tabId = undefined;
   homeTab = undefined;
+  notice = undefined;
+  cameFrom.clear();
   ownedTabs.clear();
   targetPort = undefined;
   userPinned = false;

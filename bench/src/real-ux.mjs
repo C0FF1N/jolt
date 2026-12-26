@@ -157,7 +157,7 @@ try {
   await popupEval("chrome.storage.local.set({ showCursor: true }).then(() => true)");
   await shotPopup("4-connected.png");
 
-  // 7. another browser takes the server's link: automatic retries must NOT steal it back
+  // 7. another browser joins the same server (several profiles may share one since 1.1.0): ours stays linked
   const { WebSocket: WS } = await import("ws");
   const linkedPort = (await status()).port;
   const rival = new WS(`ws://127.0.0.1:${linkedPort}`, { origin: "chrome-extension://rival" });
@@ -165,15 +165,11 @@ try {
     rival.once("open", res);
     rival.once("error", rej);
   });
-  rival.send(JSON.stringify({ type: "hello", payload: { protocolVersion: 2, capabilities: [] } }));
-  await waitFor("extension yields to the rival", async () => (await status()).state === "waiting", 5000);
-  await sleep(3500); // several retry cycles
+  rival.send(JSON.stringify({ type: "hello", payload: { protocolVersion: 2, capabilities: [], profile: { id: "rival", name: "Rival" } } }));
+  await sleep(1500);
   s = await status();
-  check("an automatic retry does not steal a link another browser holds", s.state === "waiting" && rival.readyState === WS.OPEN, JSON.stringify(s));
-  check("and the tab is not left attached while it waits", (await debuggerAttached(tabId)) === false);
+  check("another browser joining the server does not disturb this one", s.state === "connected" && rival.readyState === WS.OPEN, JSON.stringify(s));
   rival.close();
-  const tYield = await waitFor("relink after the rival leaves", async () => (await status()).state === "connected", 15000).catch(() => -1);
-  check(`it relinks by itself once the other browser lets go (${tYield} ms)`, tYield >= 0);
 
   // 8. the linked server goes away; the SAME kind of client comes back, possibly on another port
   const other = linked === srvA ? srvB : srvA;

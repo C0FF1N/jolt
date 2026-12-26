@@ -55,6 +55,7 @@ browser session you are already logged into. Nothing leaves your computer except
 | `browser_click` `browser_hover` `browser_type` `browser_select_option` `browser_upload_file` `browser_press_key` `browser_scroll` | Act on the page (also available inside `browser_batch`). |
 | `browser_click_text` | Click a visible element by its text: custom dropdown options, web-component buttons, items inside frames. Prefers matches in an open dialog. |
 | `browser_click_at` | Click a point of the last screenshot (asks first under `JOLT_POLICY=ask`). |
+| `browser_viewport` | Show the tab at a phone or tablet size (`width`, `height`, `mobile`), then `reset`. |
 | `browser_dialog` | Answer an alert/confirm/prompt/"Leave site?" dialog; while one is open other tools fail at once with `DIALOG_OPEN`. |
 | `browser_batch` | Several actions in one call, with a result per action. |
 | `browser_macro` | Save a routine under a name (`save`), run it with new values (`run`), `list`, `delete`. Elements are found by role/text at run time; use `{{var}}` for values such as passwords instead of saving them. |
@@ -71,7 +72,7 @@ Settings (environment of the server): `JOLT_POLICY=read-only` or `ask`, `JOLT_AL
 
 You need Node 22+ and Chrome.
 
-**1. The extension.** Install **Jolt** from the Chrome Web Store (search "Jolt: AI browser control"), or load it
+**1. The extension.** Install **[Jolt from the Chrome Web Store](https://chromewebstore.google.com/detail/cgbodbcoccdflknmaoekhblhjlkaijcb)**, or load it
 unpacked: download `jolt-extension-<version>.zip` from the [latest release](../../releases/latest), unzip it, then
 `chrome://extensions` → **Developer mode** → **Load unpacked**.
 

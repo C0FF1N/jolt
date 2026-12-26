@@ -148,3 +148,29 @@ describe("browser_batch tool", () => {
     expect(out.results[0].error?.message).toMatch(/UNCERTAIN/);
   });
 });
+
+describe("batch: find and ms (1.2.0)", () => {
+  it("looks `find` up when the step runs, not before the batch", async () => {
+    const { ctx, calls } = fakeContext();
+    Object.assign(ctx, {
+      lastSnapshot: {},
+      hintedGuides: new Set(),
+      requireLink: async () => ({ has: () => false }),
+      sendSocketMessage: async (type: string, payload: unknown) => {
+        calls.push({ type, payload });
+        return type === "browser_snapshot" ? '- button "Save" [ref=e7]' : "http://x/";
+      },
+    });
+    const out = await runBatch(ctx, [{ action: "navigate", url: "http://x/" }, { action: "click", find: { role: "button", text: "Save" } }], { onError: "stop", timeoutMs: 5000 });
+    expect(out.ok).toBe(true);
+    expect(calls[0].type).toBe("browser_navigate");
+    expect(calls.at(-1)).toMatchObject({ type: "browser_click", payload: { ref: "e7" } });
+  });
+
+  it("takes wait in ms, and names the unit when `time` is too big", async () => {
+    const { ctx, calls } = fakeContext();
+    await runBatch(ctx, [{ action: "wait", ms: 2500 }], { onError: "stop", timeoutMs: 5000 });
+    expect(calls[0].payload).toEqual({ time: 2.5 });
+    await expect(runBatch(ctx, [{ action: "wait", time: 2500 }], { onError: "stop", timeoutMs: 5000 })).rejects.toThrow(/in seconds/);
+  });
+});

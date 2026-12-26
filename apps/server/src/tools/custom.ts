@@ -41,6 +41,7 @@ const NetworkArgs = z.object({
   failedOnly: z.boolean().optional().describe("Only failed requests and HTTP status >= 400."),
   limit: z.number().int().min(1).max(200).optional().describe("Newest N matches (default 50)."),
   includeHeaders: z.boolean().optional().describe("Also list each response's headers (cookies and credentials are never shown)."),
+  urlOf: z.string().max(100).optional().describe("Return the whole URL of this request id (the list cuts long ones), e.g. a video file's address. Token-like values stay masked."),
   responseOf: z.string().max(100).optional().describe("Return the response body of this request id (the #id shown in the list) instead of listing. Capped at 100 KB; sign-in/token requests are refused."),
 });
 
@@ -64,6 +65,11 @@ export const getNetwork: Tool = {
         "Update the Jolt extension, then reconnect.",
       );
     }
+    if (args.urlOf !== undefined) {
+      await requireCapability(context, "netFullUrl", "browser_get_network", "reading a request's whole URL");
+      const r = (await context.sendCustom("browser_get_response", { requestId: args.urlOf, urlOnly: true })) as { url: string };
+      return { content: [{ type: "text", text: r.url }] };
+    }
     if (args.responseOf !== undefined) {
       await requireCapability(context, "netBodies", "browser_get_network", "reading response bodies");
       const r = (await context.sendCustom("browser_get_response", { requestId: args.responseOf })) as {
@@ -74,7 +80,7 @@ export const getNetwork: Tool = {
         : `${r.url}\n${r.body ?? ""}${r.truncated ? "\n[body truncated at 100 KB]" : ""}`;
       return { content: [{ type: "text", text }] };
     }
-    const { responseOf: _r, includeHeaders, ...filters } = args;
+    const { responseOf: _r, urlOf: _u, includeHeaders, ...filters } = args;
     const rows = (await context.sendCustom("browser_get_network", filters)) as NetRow[];
     const line = (r: NetRow) =>
       `${r.id ? `#${r.id} ` : ""}${r.status ?? (r.failed ? "ERR" : "...")} ${r.method} ${r.type} ${r.url}${r.ms !== undefined ? ` ${r.ms}ms` : ""}${r.failed ? ` (${r.failed})` : ""}`;
@@ -92,7 +98,7 @@ async function requireCapability(context: Context, cap: string, tool: string, wh
 }
 
 const ExtractArgs = z.object({
-  kind: z.enum(["tables", "links", "jsonld", "text"]).describe("tables: every <table> as headers+rows; links: text+href (use it to get a link's URL); jsonld: structured data (schema.org) blocks; text: the visible text of every element matching selector (up to 50, 2000 chars each)."),
+  kind: z.enum(["tables", "links", "jsonld", "text", "media"]).describe("media: src, type and size of every image, video and audio (a blob: src has no file address; find it with browser_get_network); tables: every <table> as headers+rows; links: text+href (use it to get a link's URL); jsonld: structured data (schema.org) blocks; text: the visible text of every element matching selector (up to 50, 2000 chars each)."),
   selector: z.string().max(200).optional().describe("CSS selector: limits tables/links/jsonld to one part of the page; for text, the elements to read (e.g. \".card .description\")."),
 });
 
@@ -100,13 +106,14 @@ const ExtractArgs = z.object({
 export const extract: Tool = {
   schema: {
     name: "browser_extract",
-    description: "Pull structured data from the current page: tables (headers and rows), links, or JSON-LD. Capped at 200 rows; cell text is trimmed.",
+    description: "Pull structured data from the current page: tables (headers and rows), links, media files, visible text, or JSON-LD. Capped at 200 rows; cell text is trimmed.",
     inputSchema: zodToJsonSchema(ExtractArgs),
   },
   handle: async (context, params) => {
     const args = ExtractArgs.parse(params ?? {});
     await requireCapability(context, "extract", "browser_extract", "extraction");
     if (args.kind === "text") await requireCapability(context, "extractText", "browser_extract", "text extraction");
+    if (args.kind === "media") await requireCapability(context, "extractMedia", "browser_extract", "listing media");
     const data = await context.sendCustom("browser_extract", args);
     return { content: [{ type: "text", text: JSON.stringify(data) }] };
   },
@@ -203,6 +210,36 @@ export const tabs: Tool = {
     const fmt = (r: TabRow) => `${r.current ? "*" : " "} ${r.id}  ${r.title || "(untitled)"}  ${r.url}`;
     const text = Array.isArray(out) ? (out.length ? out.map(fmt).join("\n") : "No tabs.") : "closed" in out ? `Closed tab ${out.closed}.` : `Active tab:\n${fmt(out)}`;
     return { content: [{ type: "text", text }] };
+  },
+};
+
+const ViewportArgs = z.object({
+  width: z.number().int().min(100).max(8000).optional().describe("Page width in CSS pixels, e.g. 390 for a phone, 768 for a tablet."),
+  height: z.number().int().min(100).max(8000).optional().describe("Page height in CSS pixels, e.g. 844."),
+  mobile: z.boolean().optional().describe("Behave like a touch device: mobile viewport rules, (hover: none), (pointer: coarse). Default false."),
+  deviceScaleFactor: z.number().min(0.5).max(4).optional().describe("Pixel density (default: the screen's own)."),
+  reset: z.boolean().optional().describe("true = back to the real window size."),
+});
+const viewportPolicy = readPolicy();
+
+/** Check responsive layouts without anyone resizing the window. Changes nothing on the site. */
+export const viewport: Tool = {
+  schema: {
+    name: "browser_viewport",
+    description:
+      "Show the current tab at another screen size to check phone and tablet layouts; screenshots then have that size. Lasts until reset: true, a tab switch or a disconnect. Always reset when done.",
+    inputSchema: zodToJsonSchema(ViewportArgs),
+  },
+  handle: async (context, params) => {
+    const a = ViewportArgs.parse(params ?? {});
+    if (!a.reset && (a.width === undefined || a.height === undefined)) {
+      throw new BrowserMcpError("INVALID_ARGUMENT", "Pass width and height, or reset: true.", "browser_viewport");
+    }
+    enforcePolicy(viewportPolicy, "viewport");
+    await requireCapability(context, "viewport", "browser_viewport", "changing the viewport size");
+    const r = (await context.sendCustom("browser_viewport", a)) as { width?: number; height?: number } | undefined;
+    context.record?.(a.reset ? "viewport reset" : `viewport ${a.width}x${a.height}`);
+    return { content: [{ type: "text", text: `Viewport ${a.reset ? "reset" : "set"}: the page is now ${r?.width} x ${r?.height} CSS pixels.` }] };
   },
 };
 

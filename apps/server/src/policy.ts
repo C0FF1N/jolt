@@ -71,7 +71,7 @@ export function approvalSummary(a: { action: string; element?: string; text?: st
   return `Click "${el}"`;
 }
 
-const READ_ONLY_ALLOWED = new Set(["scroll", "wait", "wait_for"]);
+const READ_ONLY_ALLOWED = new Set(["scroll", "wait", "wait_for", "viewport"]);
 
 export function hostAllowed(url: string, allowed: string[]): boolean {
   if (allowed.length === 0 || url === "about:blank") return true;

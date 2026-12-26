@@ -6,7 +6,7 @@ and visibly, through the Jolt Chrome extension. Everything stays on your compute
 
 ## Use it
 
-1. Install the **Jolt** extension from the Chrome Web Store (or load it unpacked from the
+1. Install the **[Jolt extension from the Chrome Web Store](https://chromewebstore.google.com/detail/cgbodbcoccdflknmaoekhblhjlkaijcb)** (or load it unpacked from the
    [releases](https://github.com/C0FF1N/jolt/releases)).
 2. Register this server with your MCP client:
 

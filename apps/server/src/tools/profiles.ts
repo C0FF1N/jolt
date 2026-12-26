@@ -41,7 +41,8 @@ export const profiles: Tool = {
         const read = (type: "getUrl" | "getTitle") =>
           c.sendSocketMessage(type, undefined, { timeoutMs: PAGE_READ_MS }).catch(() => "?");
         const [url, title] = await Promise.all([read("getUrl"), read("getTitle")]);
-        return `- ${who}: ${title} — ${url}`;
+        const ver = c.outdated ? ` [OUTDATED: ${c.outdated}]` : ` [Jolt ${c.extensionVersion}]`;
+        return `- ${who}: ${title} — ${url}${ver}`;
       }),
     );
     return { content: [{ type: "text", text: `${me}${rows.join("\n")}` }] };
