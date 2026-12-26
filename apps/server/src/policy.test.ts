@@ -49,6 +49,10 @@ describe("approval (JOLT_POLICY=ask)", () => {
   it("asks for risky clicks and uploads, not for ordinary ones", () => {
     expect(needsApproval({ action: "click", element: "Delete account" })).toBe(true);
     expect(needsApproval({ action: "click", element: "Place order" })).toBe(true);
+    expect(needsApproval({ action: "click_at" })).toBe(true); // an unnamed point: the user decides
+    expect(approvalSummary({ action: "click_at", x: 10, y: 20 })).toBe("Click at (10, 20) in the last screenshot");
+    expect(needsApproval({ action: "click_text", text: "Delete account" })).toBe(true);
+    expect(needsApproval({ action: "click_text", text: "March" })).toBe(false);
     expect(needsApproval({ action: "upload_file" })).toBe(true);
     expect(needsApproval({ action: "click", element: "Open menu" })).toBe(false);
     expect(needsApproval({ action: "navigate" })).toBe(false);

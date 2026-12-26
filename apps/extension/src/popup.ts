@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, MAX_AUTO_SITES, friendlyClientName, hostOf, isAutomatable, isValidPort, pickServer } from "./policy";
+import { DEFAULT_PORT, MAX_AUTO_SITES, cleanProfileName, friendlyClientName, hostOf, isAutomatable, isValidPort, pickServer } from "./policy";
 import type { Push, Request, ServerInfo, Status } from "./types";
 import { type ClientRow, clientRows, describe } from "./view-model";
 
@@ -24,6 +24,7 @@ const el = {
   cursor: $<HTMLInputElement>("cursor"),
   port: $<HTMLInputElement>("port"),
   pairing: $<HTMLInputElement>("pairing"),
+  profileName: $<HTMLInputElement>("profile-name"),
   ver: $("ver"),
   auto: $<HTMLInputElement>("auto"),
   approval: $("approval"),
@@ -243,6 +244,10 @@ el.pairing.addEventListener("change", () => {
   const v = el.pairing.value.trim().toLowerCase();
   void chrome.storage.local.set({ pairingCode: /^[0-9a-f]{32,}$/.test(v) ? v : null });
 });
+el.profileName.addEventListener("change", () => {
+  el.profileName.value = cleanProfileName(el.profileName.value);
+  void chrome.storage.local.set({ profileName: el.profileName.value });
+});
 el.port.addEventListener("change", () => {
   const v = el.port.value.trim();
   void chrome.storage.local.set({ fixedPort: v === "" ? null : Number(v) });
@@ -256,7 +261,8 @@ chrome.runtime.onMessage.addListener((m: Push) => {
 
 void (async () => {
   el.ver.textContent = `v${chrome.runtime.getManifest().version}`;
-  const saved = (await chrome.storage.local.get(["showCursor", "fixedPort", "lastPort", "pairingCode", "autoSites"])) as {
+  const saved = (await chrome.storage.local.get(["showCursor", "fixedPort", "lastPort", "pairingCode", "autoSites", "profileName"])) as {
+    profileName?: string;
     autoSites?: string[];
     pairingCode?: string | null;
     showCursor?: boolean;
@@ -266,6 +272,7 @@ void (async () => {
   autoSites = Array.isArray(saved.autoSites) ? saved.autoSites.filter((h) => typeof h === "string") : [];
   el.cursor.checked = saved.showCursor !== false;
   if (saved.pairingCode) el.pairing.value = saved.pairingCode;
+  el.profileName.value = cleanProfileName(saved.profileName);
   if (isValidPort(saved.fixedPort)) {
     el.port.value = String(saved.fixedPort);
     (el.port.closest("details") as HTMLDetailsElement | null)?.setAttribute("open", "");

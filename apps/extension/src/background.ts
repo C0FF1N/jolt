@@ -1,5 +1,8 @@
 import { cursorExpression } from "./cursor";
-import { CAPABILITIES, type Cdp, type ConsoleEntry, type NetEntry, type TabRow, type TabsApi, createHandlers, sanitizeUrl } from "./handlers";
+import {
+  CAPABILITIES, type Cdp, type ConsoleEntry, type DialogInfo, type FrameSession, type NetEntry, type TabRow, type TabsApi,
+  MAX_FULL_URL, createHandlers, pickHeaders, sanitizeUrl,
+} from "./handlers";
 import {
   ARMED_MAX_MS,
   DEFAULT_PORT,
@@ -7,10 +10,12 @@ import {
   PONG_TIMEOUT_MS,
   WAKE_ALARM,
   backoffMs,
+  cleanProfileName,
   friendlyAttachError,
   autoTarget,
   hostOf,
   isAutomatable,
+  isTaken,
   isValidPort,
   pickServer,
 } from "./policy";
@@ -112,6 +117,38 @@ function askUser(summary: string): Promise<boolean> {
   });
 }
 
+/** Out-of-process (cross-origin) iframes of the driven tab, each in its own flat debugger session. */
+const frameSessions = new Map<string, FrameSession>();
+const MAX_FRAME_SESSIONS = 30;
+const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "iframe", exclude: false }] };
+const FRAME_DOMAINS = ["Page", "Runtime", "DOM", "Accessibility"];
+
+/** chrome.debugger takes a sessionId for child sessions (Chrome 125+); @types/chrome does not know it yet. */
+const debuggee = (tab: number, sessionId?: string) => (sessionId ? { tabId: tab, sessionId } : { tabId: tab }) as chrome.debugger.Debuggee;
+
+function onFrameAttached(parent: string | undefined, p: any) {
+  const child = String(p?.sessionId ?? "");
+  const tab = tabId;
+  if (!child || tab === undefined || p?.targetInfo?.type !== "iframe" || frameSessions.size >= MAX_FRAME_SESSIONS) return;
+  frameSessions.set(child, { sessionId: child, frameId: String(p.targetInfo.targetId), parentSessionId: parent });
+  const send = (m: string, params?: object) => chrome.debugger.sendCommand(debuggee(tab, child), m, params).catch(() => undefined);
+  // Nested cross-origin frames attach through their parent frame's session.
+  void Promise.all(FRAME_DOMAINS.map((d) => send(`${d}.enable`))).then(() => send("Target.setAutoAttach", AUTO_ATTACH));
+}
+
+function onFrameDetached(sessionId: string) {
+  frameSessions.delete(sessionId);
+  for (const f of [...frameSessions.values()]) if (f.parentSessionId === sessionId) onFrameDetached(f.sessionId);
+}
+
+/** The JavaScript dialog blocking the driven tab, if any (alert, confirm, prompt, beforeunload). */
+let openDialog: DialogInfo | undefined;
+const dialogSubs = new Set<(d: DialogInfo) => void>();
+
+/** When the AI last clicked or pressed a key: a tab with no opener created right after is its doing. */
+let lastActionAt = 0;
+const ADOPT_WINDOW_MS = 3_000;
+
 /** Tabs the AI may see and use: the connected tab ("home") and tabs it opened itself. */
 const ownedTabs = new Set<number>();
 let homeTab: number | undefined;
@@ -123,12 +160,47 @@ async function tabRow(id: number): Promise<TabRow> {
   return { id, title: (t.title ?? "").slice(0, 120), url: (t.url ?? "").slice(0, 200), current: id === tabId };
 }
 
+/** The tab the AI was on before each tab it moved to: where to go back when a popup closes itself. */
+const cameFrom = new Map<number, number>();
+/** Settles when the link has moved off a closed tab, or is back on one Chrome let go of; requests wait for it. */
+let recovering: Promise<void> = Promise.resolve();
+/** Said to the AI with its next result (the tab changed under it). */
+let notice: string | undefined;
+
+/** Chrome stops painting, and holds back input for, a window that is minimised or fully covered. */
+async function bringToFront(): Promise<void> {
+  if (tabId === undefined) return;
+  const t = await chrome.tabs.update(tabId, { active: true });
+  if (!t) return;
+  const w = await chrome.windows.get(t.windowId);
+  await chrome.windows.update(t.windowId, { focused: true, ...(w.state === "minimized" ? { state: "normal" as const } : {}) });
+  await new Promise((r) => setTimeout(r, 200)); // let it draw
+}
+
+/** Shrink a screenshot here, so it is captured exactly like a full-size one (see browser_screenshot). */
+async function resizePng(data: string, width: number): Promise<string> {
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const full = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+  const canvas = new OffscreenCanvas(width, Math.max(1, Math.round((full.height * width) / full.width)));
+  const g = canvas.getContext("2d")!;
+  g.imageSmoothingQuality = "high";
+  g.drawImage(full, 0, 0, canvas.width, canvas.height);
+  full.close();
+  const out = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
 /** Move the debugger and the AI's attention to another owned tab (refs and logs do not carry over). */
 async function retarget(newId: number): Promise<void> {
   const old = tabId;
   await releaseTab();
   tabId = newId;
+  if (old !== undefined && old !== newId) cameFrom.set(newId, old);
+  openDialog = undefined;
   consoleBuf.length = 0;
+  pageUrl = undefined;
   clearNetwork();
   handlers = newHandlers();
   try {
@@ -141,6 +213,9 @@ async function retarget(newId: number): Promise<void> {
     }
     throw e;
   }
+  // Show the tab: Chrome stops painting background tabs, so screenshots came back blank and
+  // lazy (IntersectionObserver) widgets never loaded.
+  await chrome.tabs.update(newId, { active: true }).catch(() => undefined);
   await saveSession();
   publish();
 }
@@ -242,20 +317,25 @@ function setState(next: ConnState, error?: string) {
 
 // ── CDP plumbing ────────────────────────────────────────────────────────────────────────────────
 
+let pageUrl: string | undefined; // main-frame URL of the driven tab, stamped on console entries
+
 function pushConsole(entry: ConsoleEntry) {
-  consoleBuf.push(entry);
+  consoleBuf.push(pageUrl ? { ...entry, url: pageUrl } : entry);
   if (consoleBuf.length > MAX_CONSOLE) consoleBuf.shift();
 }
 
 const cdp: Cdp = {
-  send: (method, params) => {
+  send: (method, params, sessionId) => {
     if (tabId === undefined) return Promise.reject(new Error("No tab is connected"));
-    return chrome.debugger.sendCommand({ tabId }, method, params) as Promise<any>;
+    return chrome.debugger.sendCommand(debuggee(tabId, sessionId), method, params) as Promise<any>;
   },
-  once: (methods, timeoutMs) =>
+  frames: () => [...frameSessions.values()],
+  once: (methods, timeoutMs, match, sessionId) =>
     new Promise((resolve, reject) => {
-      const names = Array.isArray(methods) ? methods : [methods];
+      // Events of a child session are keyed "<session>|<method>".
+      const names = (Array.isArray(methods) ? methods : [methods]).map((m) => (sessionId ? `${sessionId}|${m}` : m));
       const done = (v: unknown) => {
+        if (match && !match(v)) return; // not the event we wait for: keep listening
         cleanup();
         resolve(v);
       };
@@ -288,11 +368,13 @@ function clearNetwork() {
 /** Track requests from Network.* events; only the fields a debugging agent needs, URLs sanitised. */
 function onNetworkEvent(method: string, p: any) {
   if (method === "Network.requestWillBeSent") {
+    const raw = String(p.request?.url ?? "");
     const entry = {
       id: String(p.requestId),
       t0: Number(p.timestamp) || 0,
       method: String(p.request?.method ?? "GET"),
-      url: sanitizeUrl(String(p.request?.url ?? "")),
+      url: sanitizeUrl(raw),
+      fullUrl: raw.length > sanitizeUrl(raw).length ? sanitizeUrl(raw, MAX_FULL_URL) : undefined,
       type: String(p.type ?? "Other"),
       timestamp: Date.now(),
     };
@@ -303,7 +385,10 @@ function onNetworkEvent(method: string, p: any) {
   }
   const e = netById.get(String(p.requestId));
   if (!e) return;
-  if (method === "Network.responseReceived") e.status = Number(p.response?.status) || undefined;
+  if (method === "Network.responseReceived") {
+    e.status = Number(p.response?.status) || undefined;
+    e.headers = pickHeaders(p.response?.headers);
+  }
   else if (method === "Network.loadingFinished") e.ms = Math.max(0, Math.round((Number(p.timestamp) - e.t0) * 1000));
   else if (method === "Network.loadingFailed") e.failed = String(p.errorText ?? "failed").slice(0, 100);
 }
@@ -312,20 +397,44 @@ const newHandlers = () =>
   createHandlers({
     cdp,
     consoleLog: () => [...consoleBuf],
-    networkLog: () => netBuf.map(({ id: _id, t0: _t0, ...rest }) => rest),
+    networkLog: () => netBuf.map(({ t0: _t0, ...rest }) => rest),
     approve: askUser,
     tabs: tabsApi,
     showCursor: () => cursorOn,
+    dialog: () => openDialog,
+    onDialog: (cb) => {
+      dialogSubs.add(cb);
+      return () => dialogSubs.delete(cb);
+    },
+    nextRef: () => ++refSeq,
+    bringToFront,
+    resizePng,
   });
+/** Shared by every tab's handlers: a ref number is never reused within this worker's life. */
+let refSeq = 0;
 // Recreated on every connect so element refs never carry over between tabs/sessions.
 let handlers = newHandlers();
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId !== tabId) return;
-  for (const fn of [...(waiters.get(method) ?? [])]) fn(params);
+  const sid = (source as { sessionId?: string }).sessionId;
   const p = params as any;
+  if (method === "Target.attachedToTarget") return onFrameAttached(sid, p);
+  if (method === "Target.detachedFromTarget") return onFrameDetached(String(p?.sessionId));
+  if (method === "Page.javascriptDialogOpening") {
+    openDialog = { type: String(p?.type ?? "alert"), message: String(p?.message ?? ""), sessionId: sid };
+    for (const fn of [...dialogSubs]) fn(openDialog);
+  } else if (method === "Page.javascriptDialogClosed") {
+    openDialog = undefined;
+  }
+  for (const fn of [...(waiters.get(sid ? `${sid}|${method}` : method) ?? [])]) fn(params);
+  if (sid) return; // console, network and navigation are tracked for the page itself only
   if (method.startsWith("Network.")) onNetworkEvent(method, p);
-  else if (method === "Runtime.consoleAPICalled") {
+  else if (method === "Page.frameNavigated" && p.frame && !p.frame.parentId) {
+    // New document in the driven tab: drop the old page's console output.
+    pageUrl = String(p.frame.url ?? "");
+    consoleBuf.length = 0;
+  } else if (method === "Runtime.consoleAPICalled") {
     const text = (p.args ?? []).map((a: any) => a.value ?? a.description ?? "").join(" ");
     pushConsole({ type: p.type, text: String(text).slice(0, 2000), timestamp: Date.now() });
   } else if (method === "Runtime.exceptionThrown") {
@@ -339,23 +448,78 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
 });
 
-// The user dismissed Chrome's debugging banner (or took the tab over with DevTools): a deliberate stop.
-chrome.debugger.onDetach.addListener((source) => {
+/**
+ * Chrome let go of the driven tab without the user asking: it closed (a lookup or sign-in popup that
+ * closes itself), or its page was swapped during a cross-site sign-in. Stay linked: go back to the tab
+ * the AI came from, or attach again. Only when neither works is the link dropped.
+ */
+async function recoverTab(id: number): Promise<void> {
+  if (tabId !== id || !wanted) return;
+  try {
+    // Chrome reports the detach a moment before a closing tab is gone, so look again before giving up.
+    for (let i = 0; ; i++) {
+      const open = await chrome.tabs.get(id).catch(() => undefined);
+      if (!open) break;
+      try {
+        await withTimeout(prepareTab(id), ATTACH_TIMEOUT_MS, "The tab did not respond to the debugger.");
+        notice = `Chrome detached from the tab for a moment; Jolt reconnected to it (${hostOf(open.url) ?? "page"}).`;
+        return;
+      } catch (e) {
+        if (i >= 5) throw e;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    if (id === homeTab) throw new Error("the connected tab was closed"); // closing it is how a user stops
+    ownedTabs.delete(id);
+    const back = [cameFrom.get(id), homeTab].find((t) => t !== undefined && ownedTabs.has(t));
+    if (back === undefined) throw new Error("no tab to go back to");
+    tabId = undefined; // nothing left to detach from
+    await retarget(back);
+    notice = `The tab you were on closed itself; Jolt is back on tab ${back}. Take a new snapshot.`;
+  } catch {
+    tabId ??= id;
+    await disconnectNow();
+  }
+}
+function startRecovery(id: number) {
+  recovering = serial(() => recoverTab(id)).catch(() => undefined);
+}
+
+chrome.debugger.onDetach.addListener((source, reason) => {
   const id = source.tabId;
-  if (id !== tabId || !attachedByUs) return;
+  if (id === undefined || id !== tabId || !attachedByUs) return;
   attachedByUs = false;
+  if (reason !== "canceled_by_user") return startRecovery(id);
+  // The user dismissed Chrome's debugging banner: a deliberate stop.
   // Re-check inside the queue: by the time it runs the user may have moved on to another tab.
   void serial(async () => {
     if (tabId === id) await disconnectNow();
   });
 });
+// A popup or tab opened BY a tab Jolt may use (window.open, OAuth sign-in windows) is adopted, so the
+// AI can follow the flow with browser_tabs. Tabs with no owned opener stay out of reach.
+// Links opened with rel=noopener (Gmail does this) have no opener: adopt a tab created in the driven
+// tab's window right after the AI clicked or pressed a key.
+chrome.tabs.onCreated.addListener((tab) => {
+  const id = tab.id;
+  if (!wanted || id === undefined || ownedTabs.size >= MAX_OWNED_TABS) return;
+  if (tab.openerTabId !== undefined) {
+    if (ownedTabs.has(tab.openerTabId)) ownedTabs.add(id);
+    return;
+  }
+  const driven = tabId;
+  if (driven === undefined || Date.now() - lastActionAt > ADOPT_WINDOW_MS) return;
+  chrome.tabs
+    .get(driven)
+    .then((t) => {
+      if (t.windowId === tab.windowId && ownedTabs.size < MAX_OWNED_TABS) ownedTabs.add(id);
+    })
+    .catch(() => undefined);
+});
 chrome.tabs.onRemoved.addListener((id) => {
   ownedTabs.delete(id);
-  if (id === tabId) {
-    void serial(async () => {
-      if (tabId === id) await disconnectNow();
-    });
-  }
+  if (id === tabId) startRecovery(id);
+  else cameFrom.delete(id);
 });
 
 function saveSession(): Promise<void> {
@@ -386,11 +550,17 @@ async function prepareTab(target: number): Promise<void> {
       clearNetwork();
     }
     attachedByUs = true;
+    frameSessions.clear();
+    openDialog = undefined;
     await Promise.all(
       ["Page", "Runtime", "DOM", "Accessibility", "Log", "Network"].map((d) =>
         chrome.debugger.sendCommand({ tabId: target }, `${d}.enable`),
       ),
     );
+    // Best effort, never fatal: cross-origin iframes (embedded apps, editors) as child sessions, and
+    // a page that believes it has focus even when the window does not (focus-only widgets, clipboard).
+    await chrome.debugger.sendCommand({ tabId: target }, "Target.setAutoAttach", AUTO_ATTACH).catch(() => undefined);
+    await chrome.debugger.sendCommand({ tabId: target }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
   } catch (e) {
     throw new AttachError(friendlyAttachError(errText(e)));
   }
@@ -407,6 +577,8 @@ async function releaseTab() {
       .catch(() => undefined);
   }
   attachedByUs = false;
+  frameSessions.clear();
+  openDialog = undefined;
   // Always detach (errors ignored): if our flag ever disagreed with reality the banner must still go.
   await chrome.debugger.detach({ tabId: id }).catch(() => undefined);
 }
@@ -415,7 +587,8 @@ async function releaseTab() {
 
 function respond(socket: WebSocket, id: string, body: { result?: unknown; error?: string }) {
   if (socket.readyState !== WebSocket.OPEN) return;
-  socket.send(JSON.stringify({ type: "messageResponse", payload: { requestId: id, ...body } }));
+  socket.send(JSON.stringify({ type: "messageResponse", payload: { requestId: id, ...body, notice } }));
+  notice = undefined;
 }
 
 async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
@@ -445,22 +618,32 @@ async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
     return;
   }
   if (typeof msg.type !== "string") return;
-  const handler = Object.hasOwn(handlers, msg.type) ? handlers[msg.type] : undefined;
-  if (!handler) {
+  if (!Object.hasOwn(handlers, msg.type)) {
     respond(socket, msg.id, { error: `Unsupported message type "${msg.type}"` });
     return;
   }
   try {
     await ready; // requests can arrive before the debugger is attached
+    await recovering; // ... or while moving off a tab that just closed
   } catch (e) {
     respond(socket, msg.id, { error: errText(e) });
     return;
   }
   const payload = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : {};
+  if (/^browser_(click|press_key)/.test(msg.type)) lastActionAt = Date.now();
   try {
-    respond(socket, msg.id, { result: await handler(payload) });
+    respond(socket, msg.id, { result: await handlers[msg.type](payload) });
   } catch (e) {
-    respond(socket, msg.id, { error: errText(e) });
+    await recovering; // the action may have closed its own tab: say where Jolt is now along with the error
+    // Chrome refuses automation on its own pages (Chrome Web Store, chrome://) even while attached;
+    // say so instead of passing on a bare protocol error the AI would keep retrying.
+    const url = tabId === undefined ? undefined : await chrome.tabs.get(tabId).then((t) => t.url).catch(() => undefined);
+    const blocked = url !== undefined && !isAutomatable(url);
+    respond(socket, msg.id, {
+      error: blocked
+        ? `BLOCKED_BY_CHROME: Chrome does not let extensions control this page (${hostOf(url) ?? url.split(":")[0]}). Ask the user to do this step by hand, or navigate to a normal website.`
+        : errText(e),
+    });
   }
 }
 
@@ -489,6 +672,15 @@ function startKeepalive(socket: WebSocket) {
 
 /** Secret from `scripts/pair.mjs`; when set, every server must prove it knows it. */
 let pairingCode: string | undefined;
+/** Random, saved once: tells this Chrome profile apart when several link to one server. */
+let profileId = "";
+/** What the user calls this profile (popup, Advanced); shown to the AI by browser_profiles. */
+let profileName = "";
+
+function helloFrame(): string {
+  const profile = profileId ? { id: profileId, name: profileName || `Profile ${profileId.slice(0, 4)}` } : undefined;
+  return JSON.stringify({ type: "hello", payload: { protocolVersion: PROTOCOL_VERSION, version: chrome.runtime.getManifest().version, capabilities: [...CAPABILITIES], profile } });
+}
 
 function openSocket(port: number): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
@@ -549,7 +741,7 @@ async function findServer(takeover: boolean): Promise<{ port: number; info?: Ser
     if (!info && !userPinned && linkedClient) {
       // Our server may be back on another port (a restart takes the lowest free one). Follow the SAME
       // kind of client, never an arbitrary one.
-      const same = (await scanPorts()).filter((s) => s.client === linkedClient && (takeover || !s.connected));
+      const same = (await scanPorts()).filter((s) => s.client === linkedClient && (takeover || !isTaken(s)));
       info = pickServer(same);
       if (info) port = info.port;
     }
@@ -557,7 +749,7 @@ async function findServer(takeover: boolean): Promise<{ port: number; info?: Ser
     if (!info && !(await isListening(port))) throw new NoServerError(port);
   }
   // Never steal a live link on an automatic retry: two armed browsers would swap it back and forth.
-  if (info?.connected && !takeover) throw new BusyError(port);
+  if (info && isTaken(info) && !takeover) throw new BusyError(port);
   return { port, info };
 }
 
@@ -599,7 +791,7 @@ async function attemptConnect(takeover = false): Promise<void> {
     // Announce capabilities right away (they do not depend on the attach): a tool call parked in the
     // server's grace wait wakes at socket open and must already see them. Requests wait on `ready`.
     socket.send(
-      JSON.stringify({ type: "hello", payload: { protocolVersion: PROTOCOL_VERSION, capabilities: [...CAPABILITIES] } }),
+      helloFrame(),
     );
     try {
       await ready;
@@ -673,6 +865,7 @@ async function connectNow(targetTab: number, requestedPort?: number, prefer?: nu
     throw new Error("Port must be between 1024 and 65535.");
   }
   consoleBuf.length = 0; // never expose another tab's/session's console output
+  pageUrl = undefined;
   handlers = newHandlers();
   tabId = targetTab;
   homeTab = targetTab;
@@ -724,6 +917,8 @@ async function disconnectNow() {
   await releaseTab();
   tabId = undefined;
   homeTab = undefined;
+  notice = undefined;
+  cameFrom.clear();
   ownedTabs.clear();
   targetPort = undefined;
   userPinned = false;
@@ -777,6 +972,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.profileName) {
+    profileName = cleanProfileName(changes.profileName.newValue);
+    if (ws?.readyState === WebSocket.OPEN) ws.send(helloFrame()); // the server renames this profile
+  }
   if (area === "local" && changes.pairingCode) {
     pairingCode = isPairingCode(changes.pairingCode.newValue) ? changes.pairingCode.newValue : undefined;
   }
@@ -792,7 +991,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Registered before the initial resume so a popup status query is answered after it settles.
 const ready = serial(async () => {
-  const saved = (await chrome.storage.local.get(["showCursor", "lastPort", "pairingCode", "autoSites"])) as {
+  const saved = (await chrome.storage.local.get(["showCursor", "lastPort", "pairingCode", "autoSites", "profileId", "profileName"])) as {
+    profileId?: string;
+    profileName?: string;
     autoSites?: string[];
     showCursor?: boolean;
     lastPort?: number;
@@ -801,6 +1002,12 @@ const ready = serial(async () => {
   cursorOn = saved.showCursor !== false;
   autoSites = Array.isArray(saved.autoSites) ? saved.autoSites.filter((h) => typeof h === "string") : [];
   pairingCode = isPairingCode(saved.pairingCode) ? saved.pairingCode : undefined;
+  profileName = cleanProfileName(saved.profileName);
+  if (typeof saved.profileId === "string" && /^[\w-]{8,64}$/.test(saved.profileId)) profileId = saved.profileId;
+  else {
+    profileId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+    await chrome.storage.local.set({ profileId });
+  }
   lastPort = isValidPort(saved.lastPort) ? saved.lastPort : undefined;
   await resumeNow();
   publish();

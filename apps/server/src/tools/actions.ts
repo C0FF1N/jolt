@@ -13,6 +13,15 @@ const element = z.object({
   ref: z.string().describe("Exact target element reference from the page snapshot"),
 });
 
+const Modifiers = z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).max(4).optional();
+
+/** ref alone = element centre; ref + x,y = offset from its top-left; x,y alone = viewport CSS pixels. */
+const DragPoint = z.object({
+  ref: z.string().optional().describe("Element ref from a snapshot (e.g. a canvas)."),
+  x: z.number().optional(),
+  y: z.number().optional(),
+});
+
 /**
  * The single list of primitives shared by individual tools and browser_batch,
  * so a batched action is validated and executed exactly like a standalone one.
@@ -22,8 +31,18 @@ export const ActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("navigate"), url: z.string() }),
   z.object({ action: z.literal("go_back") }),
   z.object({ action: z.literal("go_forward") }),
-  element.extend({ action: z.literal("click") }),
+  element.extend({
+    action: z.literal("click"),
+    button: z.enum(["left", "right", "middle"]).optional(),
+    double: z.boolean().optional(),
+    modifiers: Modifiers,
+  }),
   element.extend({ action: z.literal("hover") }),
+  z.object({
+    action: z.literal("drag"),
+    points: z.array(DragPoint).min(2).max(200),
+    modifiers: Modifiers,
+  }),
   element.extend({
     action: z.literal("type"),
     text: z.string(),
@@ -37,7 +56,22 @@ export const ActionSchema = z.discriminatedUnion("action", [
     action: z.literal("upload_file"),
     paths: z.array(z.string()).min(1).max(20),
   }),
-  z.object({ action: z.literal("press_key"), key: z.string() }),
+  z.object({ action: z.literal("press_key"), key: z.string(), repeat: z.number().int().min(1).max(100).optional() }),
+  z.object({
+    action: z.literal("click_at"),
+    x: z.number().min(0).max(20_000),
+    y: z.number().min(0).max(20_000),
+    button: z.enum(["left", "right", "middle"]).optional(),
+    double: z.boolean().optional(),
+    modifiers: Modifiers,
+    imageWidth: z.number().int().min(1).max(20_000).optional(),
+  }),
+  z.object({
+    action: z.literal("click_text"),
+    text: z.string().min(1).max(500),
+    exact: z.boolean().optional(),
+    nth: z.number().int().min(0).max(50).optional(),
+  }),
   z.object({
     action: z.literal("scroll"),
     direction: z.enum(["up", "down", "left", "right"]).optional(),
@@ -45,7 +79,7 @@ export const ActionSchema = z.discriminatedUnion("action", [
     element: z.string().optional(),
     ref: z.string().optional(),
   }),
-  z.object({ action: z.literal("wait"), time: z.number().min(0).max(300) }),
+  z.object({ action: z.literal("wait"), time: z.number().min(0).max(300, "must be at most 300: `time` is in seconds (use `ms` for milliseconds)") }),
   z.object({
     action: z.literal("wait_for"),
     text: z.string().min(1).max(500).optional(),
@@ -57,13 +91,18 @@ export const ActionSchema = z.discriminatedUnion("action", [
 export type Action = z.infer<typeof ActionSchema>;
 
 const WAIT_FOR_DEFAULT_MS = 10_000;
+/** Added to a click's status when Chrome never confirmed it: "Clicked" alone would be a false success. */
+const slowNote = (r: unknown) =>
+  (r as { slow?: boolean } | undefined)?.slow
+    ? ". WARNING: Chrome was slow to confirm this click (a busy page, or a covered window), so it may not have landed. Check the page before going on"
+    : "";
 /** Slack added on top of an operation's own duration for transport latency. */
 const TRANSPORT_SLACK_MS = 10_000;
 
 const policy = readPolicy();
 
 const STATE_CHANGING = new Set<Action["action"]>([
-  "navigate", "go_back", "go_forward", "click", "type", "select_option", "upload_file", "press_key",
+  "navigate", "go_back", "go_forward", "click", "drag", "type", "select_option", "upload_file", "press_key", "click_text", "click_at",
 ]);
 
 /** Fails fast (before touching the browser) unless every path is an allowed, existing, absolute file. */
@@ -149,12 +188,32 @@ async function performRaw(
     case "go_forward":
       await context.sendSocketMessage("browser_go_forward", {}, { timeoutMs: cap(30_000) });
       return "Navigated forward";
-    case "click":
-      await context.sendSocketMessage("browser_click", { element: a.element, ref: a.ref }, { timeoutMs: cap(30_000) });
-      return `Clicked "${a.element}"`;
+    case "click": {
+      const extra = (a.button !== undefined && a.button !== "left") || a.double === true || (a.modifiers?.length ?? 0) > 0;
+      if (!extra) {
+        const r = await context.sendSocketMessage("browser_click", { element: a.element, ref: a.ref }, { timeoutMs: cap(30_000) });
+        return `Clicked "${a.element}"${slowNote(r)}`;
+      }
+      if (!(await context.requireLink()).has("pointer")) {
+        throw new BrowserMcpError("UNSUPPORTED", "The connected extension cannot right-click, double-click or hold modifiers.", "click", "Update the Jolt extension.");
+      }
+      const r = await context.sendCustom(
+        "browser_click_ex",
+        { element: a.element, ref: a.ref, button: a.button, double: a.double, modifiers: a.modifiers },
+        { timeoutMs: cap(30_000) },
+      );
+      const how = [...(a.modifiers ?? []), a.double ? "double" : "", a.button && a.button !== "left" ? a.button : ""].filter(Boolean).join("+");
+      return `Clicked "${a.element}" (${how})${slowNote(r)}`;
+    }
     case "hover":
       await context.sendSocketMessage("browser_hover", { element: a.element, ref: a.ref }, { timeoutMs: cap(30_000) });
       return `Hovered over "${a.element}"`;
+    case "drag":
+      if (!(await context.requireLink()).has("drag")) {
+        throw new BrowserMcpError("UNSUPPORTED", "The connected extension does not support drag.", "drag", "Update the Jolt extension.");
+      }
+      await context.sendCustom("browser_drag", { points: a.points, modifiers: a.modifiers }, { timeoutMs: cap(30_000) });
+      return `Dragged along ${a.points.length} point(s)`;
     case "type":
       await context.sendSocketMessage(
         "browser_type",
@@ -186,9 +245,44 @@ async function performRaw(
         { timeoutMs: cap(30_000) },
       );
       return `Uploaded ${a.paths.length} file(s) to "${a.element}"`;
-    case "press_key":
-      await context.sendSocketMessage("browser_press_key", { key: a.key }, { timeoutMs: cap(30_000) });
-      return `Pressed key ${a.key}`;
+    case "press_key": {
+      const times = a.repeat ?? 1;
+      for (let i = 0; i < times; i++) {
+        await context.sendSocketMessage("browser_press_key", { key: a.key }, { timeoutMs: cap(30_000) });
+      }
+      return times > 1 ? `Pressed key ${a.key} ${times} times` : `Pressed key ${a.key}`;
+    }
+    case "click_at": {
+      if (!(await context.requireLink()).has("clickAt")) {
+        throw new BrowserMcpError("UNSUPPORTED", "The connected Jolt extension cannot click at coordinates.", "click_at", "Reload the Jolt extension (chrome://extensions) and reconnect the tab.");
+      }
+      if (a.imageWidth !== undefined && !(await context.requireLink()).has("clickAtImageWidth")) {
+        throw new BrowserMcpError("UNSUPPORTED", "The connected Jolt extension ignores imageWidth, so the click would miss.", "click_at", "Update the Jolt extension, or use coordinates from a screenshot taken with the default maxWidth.");
+      }
+      const r = (await context.sendCustom(
+        "browser_click_at",
+        { x: a.x, y: a.y, button: a.button, double: a.double, modifiers: a.modifiers, imageWidth: a.imageWidth },
+        { timeoutMs: cap(30_000) },
+      )) as { x?: number; y?: number } | undefined;
+      return `Clicked at (${a.x}, ${a.y}) in the last screenshot${r?.x !== undefined ? ` = page (${r.x}, ${r.y})` : ""}${slowNote(r)}`;
+    }
+    case "click_text": {
+      if (!(await context.requireLink()).has("clickText")) {
+        throw new BrowserMcpError(
+          "UNSUPPORTED",
+          "The connected Jolt extension does not support clicking by text.",
+          "click_text",
+          "Reload the Jolt extension (chrome://extensions) and reconnect the tab.",
+        );
+      }
+      const r = (await context.sendCustom(
+        "browser_click_text",
+        { text: a.text, exact: a.exact ?? false, nth: a.nth ?? 0 },
+        { timeoutMs: cap(30_000) },
+      )) as { matches?: number } | undefined;
+      const n = r?.matches ?? 1;
+      return `Clicked "${a.text}"${n > 1 ? ` (match ${(a.nth ?? 0) + 1} of ${n})` : ""}${slowNote(r)}`;
+    }
     case "scroll": {
       if (!a.direction && !a.ref) {
         throw new BrowserMcpError(
@@ -205,11 +299,12 @@ async function performRaw(
           "Use browser_press_key with PageDown/PageUp, or update the Jolt extension.",
         );
       }
-      await context.sendCustom(
+      const r = (await context.sendCustom(
         "browser_scroll",
         { ref: a.ref, direction: a.direction, pixels: a.pixels },
         { timeoutMs: cap(30_000) },
-      );
+      )) as { moved?: boolean } | undefined;
+      if (r?.moved === false) return `Nothing scrolled ${a.direction}: the page is already at that end, or its content scrolls inside an element (pass its ref)`;
       return a.direction
         ? `Scrolled ${a.direction}${a.element ? ` in "${a.element}"` : ""}`
         : `Scrolled "${a.element ?? a.ref}" into view`;

@@ -11,6 +11,8 @@ const ResponseFrame = z.object({
     requestId: z.string(),
     result: z.unknown().optional(),
     error: z.string().optional(),
+    /** Something the AI should know that no call asked about (its tab closed, Jolt moved). */
+    notice: z.string().max(500).optional().catch(undefined),
   }),
 });
 
@@ -19,8 +21,17 @@ const HelloFrame = z.object({
   payload: z.object({
     protocolVersion: z.number().int(),
     capabilities: z.array(z.string()).max(64),
+    /** Extension version; not sent before 1.2.0. */
+    version: z.string().max(32).optional().catch(undefined),
+    /** Which Chrome profile this is (one extension instance per profile). Older extensions omit it. */
+    profile: z
+      .object({ id: z.string().regex(/^[\w-]{1,64}$/), name: z.string().max(48) })
+      .optional()
+      .catch(undefined),
   }),
 });
+
+export type ProfileId = { id: string; name: string };
 
 const AuthFrame = z.object({
   type: z.literal("auth"),
@@ -35,7 +46,7 @@ export type LinkOptions = {
   /** Frames larger than this are dropped (protects the server's memory). */
   maxFrameBytes?: number;
   /** Called when the extension announces itself (new-protocol extensions only). */
-  onHello?: () => void;
+  onHello?: (profile: ProfileId | undefined) => void;
 };
 
 type Pending = {
@@ -59,13 +70,15 @@ export class ExtensionLink {
   private readonly maxPending: number;
   private readonly defaultTimeoutMs: number;
   private readonly maxFrameBytes: number;
-  private readonly onHello: (() => void) | undefined;
+  private readonly onHello: ((profile: ProfileId | undefined) => void) | undefined;
   private closed = false;
   private readonly pairingSecret: string | undefined;
   private readonly serverNonce = newNonce();
   private authed: boolean;
   capabilities: ReadonlySet<string> = new Set();
   protocolVersion = 0;
+  extensionVersion: string | undefined;
+  private notices: string[] = [];
   /** The extension said "bye": the user disconnected on purpose, so waiting for a reconnect is pointless. */
   saidGoodbye = false;
 
@@ -95,6 +108,11 @@ export class ExtensionLink {
 
   has(capability: string): boolean {
     return this.capabilities.has(capability);
+  }
+
+  /** Notices received since the last call, oldest first. */
+  takeNotices(): string[] {
+    return this.notices.splice(0);
   }
 
   send(
@@ -237,8 +255,9 @@ export class ExtensionLink {
     if (hello.success) {
       this.protocolVersion = hello.data.payload.protocolVersion;
       this.capabilities = new Set(hello.data.payload.capabilities);
+      this.extensionVersion = hello.data.payload.version;
       trace("ws.hello", { protocolVersion: this.protocolVersion });
-      this.onHello?.();
+      this.onHello?.(hello.data.payload.profile);
       return;
     }
     const res = ResponseFrame.safeParse(json);
@@ -246,7 +265,8 @@ export class ExtensionLink {
       trace("ws.drop_unknown_frame");
       return;
     }
-    const { requestId, result, error } = res.data.payload;
+    const { requestId, result, error, notice } = res.data.payload;
+    if (notice) this.notices.push(notice);
     this.settle(requestId, (p) => {
       trace("ws.response", {
         type: p.type,

@@ -20,6 +20,8 @@ export type SnapshotLimits = {
   maxTextLength: number;
   /** Keep only controls, headings and dialogs (drops static text and structure). */
   interactiveOnly?: boolean;
+  /** Ref name for an element; lets the caller keep one ref per element across snapshots. Default e1, e2, ... */
+  refFor?: (backendDOMNodeId: number) => string;
 };
 
 export const DEFAULT_LIMITS: SnapshotLimits = {
@@ -134,7 +136,7 @@ export function buildSnapshot(
       if (value) head += ` [value="${value}"]`;
     }
     if (node.backendDOMNodeId !== undefined) {
-      const ref = `e${refs.size + 1}`;
+      const ref = lim.refFor ? lim.refFor(node.backendDOMNodeId) : `e${refs.size + 1}`;
       refs.set(ref, node.backendDOMNodeId);
       meta.set(ref, { role, name });
       head += ` [ref=${ref}]`;

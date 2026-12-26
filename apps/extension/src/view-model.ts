@@ -1,4 +1,4 @@
-import { friendlyClientName, isAutomatable } from "./policy";
+import { friendlyClientName, isAutomatable, isTaken } from "./policy";
 import type { ServerInfo, Status } from "./types";
 
 /** Everything the popup shows is derived here, so it can be tested without a DOM. */
@@ -129,12 +129,12 @@ export function clientRows(servers: ServerInfo[], status: Status, selectedPort: 
     .sort((a, b) => a.port - b.port)
     .map((s) => {
       const current = status.state === "connected" && status.port === s.port;
-      const takenElsewhere = s.connected && !current;
+      const takenElsewhere = isTaken(s) && !current;
       const meta = takenElsewhere ? "has a tab" : s.wanting ? "needs a tab" : "";
       return {
         port: s.port,
         name: s.label ? `${friendlyClientName(s.client)} · ${s.label}` : friendlyClientName(s.client),
-        meta: meta ? `:${s.port} · ${meta}` : `:${s.port}`,
+        meta: [`:${s.port}`, s.code, meta].filter(Boolean).join(" · "),
         selected: s.port === selectedPort,
         current,
       };

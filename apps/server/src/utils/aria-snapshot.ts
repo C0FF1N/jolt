@@ -1,6 +1,7 @@
 import { env } from "@repo/config/env";
 
 import type { Context } from "@/context";
+import { guideHint } from "@/guides";
 import type { ToolResult } from "@/tools/tool";
 import { diffSnapshots } from "@/utils/snapshot-diff";
 import { boundText, defaultMaxSnapshotChars } from "@/utils/bound";
@@ -48,7 +49,7 @@ export async function captureAriaSnapshot(
   const opts: SnapshotOptions =
     typeof options === "string" ? { status: options } : options;
   const { url, title, snapshot } = await readPage(context, opts.mode);
-  context.lastSnapshot = { mode: opts.mode ?? "full", text: snapshot };
+  context.lastSnapshot[opts.mode ?? "full"] = snapshot;
   const bounded = boundText(snapshot, {
     maxChars: opts.maxChars ?? defaultMaxSnapshotChars(),
     offset: opts.offset,
@@ -63,7 +64,7 @@ export async function captureAriaSnapshot(
         type: "text",
         text: `${status ? `${status}\n` : ""}
 - Page URL: ${url}
-- Page Title: ${title}
+- Page Title: ${title}${guideHint(context, url)}
 - Page Snapshot
 \`\`\`yaml
 ${bounded.text}
@@ -87,13 +88,14 @@ export async function capturePageSummary(
 
 /** Only what changed since the last snapshot of the same mode; falls back to a full snapshot when there is none. */
 export async function captureSnapshotDiff(context: Context, mode?: SnapshotOptions["mode"]): Promise<ToolResult> {
-  const prev = context.lastSnapshot;
-  const { url, title, snapshot } = await readPage(context, mode);
-  context.lastSnapshot = { mode: mode ?? "full", text: snapshot };
-  if (!prev || prev.mode !== (mode ?? "full")) {
-    return captureAriaSnapshot(context, { mode, status: "No earlier snapshot to compare with: full snapshot." });
+  const prev = context.lastSnapshot[mode ?? "full"];
+  if (prev === undefined) {
+    return captureAriaSnapshot(context, { mode, status: `No earlier ${mode ?? "full"} snapshot of this tab to compare with: full snapshot.` });
   }
-  const d = diffSnapshots(prev.text, snapshot);
+  const { url, title, snapshot } = await readPage(context, mode);
+  context.lastSnapshot[mode ?? "full"] = snapshot;
+  // Extensions with frame support (1.1+) also keep refs stable across snapshots.
+  const d = diffSnapshots(prev, snapshot, (await context.requireLink()).has("frames"));
   return { content: [{ type: "text", text: `- Page URL: ${url}
 - Page Title: ${title}
 ${d.text}` }] };

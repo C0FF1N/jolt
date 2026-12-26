@@ -7,6 +7,7 @@ import { captureAriaSnapshot, capturePageSummary } from "@/utils/aria-snapshot";
 import { now } from "@/utils/trace";
 
 import { type Action, ActionSchema, perform } from "./actions";
+import { FindSchema, type MacroStep, NEEDS_ELEMENT, resolveFind } from "./macro";
 import type { Tool, ToolResult } from "./tool";
 
 export const MAX_BATCH_ACTIONS = 20;
@@ -19,7 +20,7 @@ const BatchArgs = z.object({
     .min(1)
     .max(MAX_BATCH_ACTIONS)
     .describe(
-      `1-${MAX_BATCH_ACTIONS} actions run strictly in order. Each: {action: navigate|go_back|go_forward|click|hover|type|select_option|upload_file|press_key|scroll|wait|wait_for, ...args}. click/hover/type/select_option/upload_file need element+ref from a prior snapshot. scroll takes direction (up/down/left/right) and optional pixels, or a ref to scroll into view.`,
+      `1-${MAX_BATCH_ACTIONS} actions run strictly in order. Each: {action: navigate|go_back|go_forward|click|hover|type|select_option|upload_file|press_key|click_text|click_at|scroll|wait|wait_for, ...args}. click/hover/type/select_option/upload_file need element+ref from a prior snapshot, or find:{role?,text?} instead, looked up when the step runs (use it after a navigate in the same batch, when refs are gone). press_key takes an optional repeat (1-100). click_text {text, exact?, nth?} clicks a visible element by its text (no ref; works for custom dropdown options). click_at {x, y, imageWidth?} clicks a point of the last screenshot. wait takes time in seconds, or ms. scroll takes direction (up/down/left/right) and optional pixels, or a ref to scroll into view.`,
     ),
   onError: z
     .enum(["stop", "continue"])
@@ -66,7 +67,17 @@ export async function runBatch(
   rawActions: unknown[],
   opts: { onError: "stop" | "continue"; timeoutMs: number },
 ): Promise<BatchOutcome> {
-  const actions: Action[] = rawActions.map((raw, i) => {
+  const finds = new Map<number, MacroStep["find"]>();
+  const actions: Action[] = rawActions.map((input, i) => {
+    let raw = input as Record<string, unknown>;
+    if (raw?.action === "wait" && typeof raw.ms === "number" && raw.time === undefined) raw = { action: "wait", time: raw.ms / 1000 };
+    if (raw?.find !== undefined && raw.ref === undefined && NEEDS_ELEMENT.has(String(raw.action))) {
+      const find = FindSchema.safeParse(raw.find);
+      if (find.success && (find.data.role || find.data.text)) {
+        finds.set(i, find.data);
+        raw = { element: find.data.text ?? find.data.role, ...raw, ref: "e0" }; // the real ref is looked up when the step runs
+      }
+    }
     const parsed = ActionSchema.safeParse(raw);
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
@@ -107,7 +118,9 @@ export async function runBatch(
     }
     const startedAt = now();
     try {
-      const message = await perform(context, a, { deadlineMs: Math.ceil(remaining) });
+      const find = finds.get(i);
+      const step = find ? ((await resolveFind(context, { ...a, find }, "browser_batch")) as Action) : a;
+      const message = await perform(context, step, { deadlineMs: Math.ceil(remaining) });
       results.push({
         index: i,
         action: a.action,

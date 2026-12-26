@@ -29,8 +29,10 @@ export function parseServerInfo(body: unknown, expectedPort?: number): ServerInf
     startedAt: Math.min(Math.max(0, b.startedAt), Date.now()),
     client: clip(b.client, 64) ?? null,
     connected: b.connected === true,
+    multi: b.multi === true,
     pairing: b.pairing === true,
     label: clip(b.label, 48),
+    code: typeof b.code === "string" && /^[A-Z0-9]{4}$/.test(b.code) ? b.code : undefined,
     wanting: b.wanting === true,
     recent: Array.isArray(b.recent) ? b.recent.slice(-8).map((x) => clip(x, 120) ?? "").filter(Boolean) : undefined,
   };

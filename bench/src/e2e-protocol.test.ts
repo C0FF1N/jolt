@@ -72,15 +72,21 @@ function fakePage() {
 
 function connectExtension(
   port: number,
-  { caps = [...CAPABILITIES] as string[], origin }: { caps?: string[]; origin?: string } = {},
+  {
+    caps = [...CAPABILITIES] as string[],
+    origin,
+    profile,
+    delayMs = 0,
+  }: { caps?: string[]; origin?: string; profile?: { id: string; name: string }; delayMs?: number } = {},
 ) {
   const { page, cdp } = fakePage();
   const handlers = createHandlers({ cdp, consoleLog: () => [] });
+  const hello = () => JSON.stringify({ type: "hello", payload: { protocolVersion: 2, capabilities: caps, profile } });
   const ws = new WebSocket(`ws://127.0.0.1:${port}`, { origin });
   const opened = new Promise<void>((resolve, reject) => {
     ws.once("open", () => {
       if (caps.length) {
-        ws.send(JSON.stringify({ type: "hello", payload: { protocolVersion: 2, capabilities: caps } }));
+        ws.send(hello());
       }
       resolve();
     });
@@ -98,12 +104,13 @@ function connectExtension(
       ws.readyState === ws.OPEN &&
       ws.send(JSON.stringify({ type: "messageResponse", payload: { requestId: msg.id, ...body } }));
     try {
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs)); // simulated page work
       respond({ result: await handlers[msg.type](msg.payload ?? {}) });
     } catch (e) {
       respond({ error: (e as Error).message });
     }
   });
-  return { ws, page, opened, frames };
+  return { ws, page, opened, frames, hello };
 }
 
 let client: Client;
@@ -457,6 +464,133 @@ describe.skipIf(!built)("shutdown", () => {
     const started = Date.now();
     await client.close();
     expect(Date.now() - started).toBeLessThan(5000);
+    ext.ws.close();
+  });
+});
+
+describe.skipIf(!built)("several Chrome profiles in one session", () => {
+  afterEach(async () => {
+    await client.close().catch(() => {});
+  });
+  const P = (n: string) => ({ id: `id${n}0000000`, name: `Ads ${n}` });
+  const three = async (opts: { delayMs?: number } = {}) => {
+    const exts = ["A", "B", "C"].map((n) => connectExtension(port, { profile: P(n), ...opts }));
+    await Promise.all(exts.map((e) => e.opened));
+    await vi.waitFor(async () => {
+      const info = await (await fetch(`http://127.0.0.1:${port}/info`)).json();
+      expect(info.profiles.filter((p: { connected: boolean }) => p.connected)).toHaveLength(3);
+    });
+    return exts;
+  };
+
+  it("links three profiles at once and lists them, without one replacing another", async () => {
+    await startServer();
+    const exts = await three();
+    const info = await (await fetch(`http://127.0.0.1:${port}/info`)).json();
+    expect(info).toMatchObject({ multi: true, connected: true });
+    expect(info.profiles.map((p: { name: string }) => p.name).sort()).toEqual(["Ads A", "Ads B", "Ads C"]); // link order varies
+    const r = await call("browser_profiles");
+    expect(info.code).toMatch(/^[A-Z0-9]{4}$/);
+    expect(text(r)).toContain(`This session's entry in the Jolt popup: "`); // so the user picks the right session
+    expect(text(r)).toContain(`:${port} · ${info.code}"`);
+    for (const n of ["A", "B", "C"]) expect(text(r)).toContain(`"Ads ${n}" (id ${P(n).id}): Login`);
+    for (const e of exts) expect(e.frames.find((f) => f.type === "welcome")?.payload.profile.name).toMatch(/^Ads [ABC]$/);
+    exts.forEach((e) => e.ws.close());
+  });
+
+  it("every tool takes an optional profile argument", async () => {
+    await startServer();
+    const { tools } = await client.listTools();
+    for (const t of tools.filter((t) => t.name !== "browser_profiles")) {
+      expect((t.inputSchema as any).properties.profile, t.name).toBeDefined();
+      expect((t.inputSchema as any).required ?? []).not.toContain("profile");
+    }
+  });
+
+  it("acts in the named profile only (each page gets its own text)", async () => {
+    await startServer();
+    const exts = await three();
+    await Promise.all(["A", "B", "C"].map((n) => call("browser_snapshot", { profile: `Ads ${n}` }))); // refs are per profile
+    const typed = await Promise.all(
+      ["A", "B", "C"].map((n) => call("browser_type", { element: "Email", ref: "e1", text: `${n}@ads`, submit: false, profile: `ads ${n.toLowerCase()}` })),
+    );
+    expect(typed.every((r) => !r.isError)).toBe(true);
+    expect(exts.map((e) => e.page.email)).toEqual(["A@ads", "B@ads", "C@ads"]);
+    exts.forEach((e) => e.ws.close());
+  });
+
+  it("runs work in different profiles in parallel, not one after another", async () => {
+    await startServer();
+    const exts = await three({ delayMs: 400 });
+    const started = Date.now();
+    const rs = await Promise.all(["A", "B", "C"].map((n) => call("browser_press_key", { key: "Tab", profile: `Ads ${n}` })));
+    expect(rs.every((r) => !r.isError)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1000); // serial would be >= 1200 ms
+    exts.forEach((e) => e.ws.close());
+  });
+
+  it("refuses to guess when several are connected and none is named", async () => {
+    await startServer();
+    const exts = await three();
+    const r = await call("browser_snapshot");
+    expect(r.isError).toBe(true);
+    expect(text(r)).toMatch(/3 browser profiles are linked/);
+    expect(text(r)).toContain('"Ads B"');
+    const unknown = await call("browser_snapshot", { profile: "Ads Z" });
+    expect(text(unknown)).toMatch(/NO_CONNECTION.*No browser profile "Ads Z"/s);
+    exts.forEach((e) => e.ws.close());
+  });
+
+  it("never routes an unnamed call to the one profile left while the others are briefly away", async () => {
+    await startServer();
+    const [a, b, c] = await three();
+    b.ws.terminate();
+    c.ws.terminate();
+    await new Promise((r) => setTimeout(r, 150));
+    const r = await call("browser_snapshot");
+    expect(r.isError).toBe(true);
+    expect(text(r)).toMatch(/3 browser profiles are linked/);
+    // A profile disconnected on purpose (bye) stops counting.
+    const b2 = connectExtension(port, { profile: P("B") });
+    const c2 = connectExtension(port, { profile: P("C") });
+    await Promise.all([b2.opened, c2.opened]);
+    for (const e of [b2, c2]) e.ws.send(JSON.stringify({ type: "bye" }));
+    await new Promise((r) => setTimeout(r, 100));
+    [b2, c2].forEach((e) => e.ws.close());
+    await new Promise((r) => setTimeout(r, 150));
+    const ok = await call("browser_snapshot");
+    expect(ok.isError).toBeFalsy();
+    a.ws.close();
+  });
+
+  it("a profile that drops is healed by its reconnect; the call waits, the others are untouched", async () => {
+    await startServer("3000");
+    const [a, b, c] = await three();
+    a.ws.terminate(); // e.g. Chrome restarted the extension's service worker
+    await new Promise((r) => setTimeout(r, 100));
+    const pending = call("browser_snapshot", { profile: "Ads A" });
+    const other = await call("browser_snapshot", { profile: "Ads B" });
+    expect(other.isError).toBeFalsy();
+    await new Promise((r) => setTimeout(r, 300));
+    const back = connectExtension(port, { profile: P("A") });
+    await back.opened;
+    const r = await pending;
+    expect(r.isError).toBeFalsy();
+    expect(text(r)).toContain('textbox "Email"');
+    [back, b, c].forEach((e) => e.ws.close());
+  });
+
+  it("a second hello renames the profile in place", async () => {
+    await startServer();
+    const ext = connectExtension(port, { profile: P("A") });
+    await ext.opened;
+    ext.ws.send(JSON.stringify({ type: "hello", payload: { protocolVersion: 2, capabilities: [...CAPABILITIES], profile: { id: "other-id", name: "Renamed" } } }));
+    await vi.waitFor(async () => {
+      const info = await (await fetch(`http://127.0.0.1:${port}/info`)).json();
+      expect(info.profiles).toEqual([{ id: P("A").id, name: "Renamed", connected: true }]); // the id never changes
+    });
+    const r = await call("browser_snapshot", { profile: "renamed" });
+    expect(r.isError).toBeFalsy();
     ext.ws.close();
   });
 });
