@@ -27,7 +27,7 @@ byte-reproducible; its SHA-256 sits next to it). Assets are in [`assets/`](asset
 ### Detailed description
 
 ```text
-Jolt lets MCP clients that can launch a local server, such as Claude Code and VS Code (Copilot agent mode), use your real browser: the one tab you choose, already logged in, on your own computer.
+Jolt lets MCP clients that can launch a local server, such as Claude Code and VS Code (Copilot agent mode), use your real browser: the tab you choose, already logged in, on your own computer.
 
 HOW IT WORKS
 1. Install Jolt. A setup page opens with a prompt to copy: paste it into your AI app and it installs the free, open-source Jolt server for you. Manual steps are there too.
@@ -35,22 +35,22 @@ HOW IT WORKS
 3. Ask your AI to work on the page: read it, click, type, fill forms, take screenshots, check the console. Once connected, Jolt shows how to use it and prompts to try.
 
 WHY JOLT
-• Visible: a cursor glides to every click, so you always see what the AI is doing. Turn it off any time.
+• Visible: a cursor glides to every click, so you can see what the AI is doing. Turn it off any time.
 • Seamless: Claude Code and VS Code can run at the same time. Jolt finds each of them automatically.
 • Self-healing: restart your client and Jolt reconnects by itself, usually within a second.
 • Lean: a one-call batch tool, optional snapshot-free actions and bounded page snapshots.
-• Hands over when needed: for a sign-in, a code or a CAPTCHA, the AI shows a "Your turn" card in the page and waits until you press Done.
+• Hands over when needed: for a sign-in, a code or a CAPTCHA, the AI can show a "Your turn" card in the page and wait until you press Done.
 • Learns by watching: do a task once while Jolt records it, and your AI can repeat it. Passwords are never saved.
 • Parallel: the AI can work in several tabs it opened at once, while your own tab stays in front.
-• Private: everything stays on your computer (127.0.0.1). No account, no telemetry, no remote code.
+• Private: Jolt sends page data only to the Jolt server on your own computer (127.0.0.1). No account, no telemetry, no remote code.
 • Open source (Apache-2.0): github.com/C0FF1N/jolt
-• You stay in control: nothing happens until you press Connect on a tab. Chrome shows its debugging notice while a tab is connected. Disconnect whenever you like.
+• You stay in control: nothing happens until you press Connect on a tab, unless you turn on auto-connect for a site. Chrome shows its debugging notice while a tab is connected. Disconnect whenever you like.
 
 REQUIRES A COMPANION PROGRAM
 Jolt needs the Jolt MCP server: one file, jolt-server.mjs, from github.com/C0FF1N/jolt/releases, run with Node.js 22 or newer. Your MCP client launches it for you. Without it the popup simply says "No MCP client yet".
 
 IMPORTANT
-Connecting a tab lets your MCP client, and whatever AI service that client uses, read and control that tab. Only connect tabs you are comfortable sharing.
+Connecting a tab lets your MCP client, and whatever AI service that client uses, read and control that tab and the tabs opened from it. Only connect tabs you are comfortable sharing.
 
 Jolt is an independent project. It is not affiliated with or endorsed by Anthropic, Microsoft or the Browser MCP project; product names are used only to describe compatibility.
 ```
@@ -59,17 +59,17 @@ Jolt is an independent project. It is not affiliated with or endorsed by Anthrop
 
 **Single purpose** (paste as written):
 
-> Let an MCP client that the user runs on their own computer operate one browser tab that the user explicitly connects.
+> Let an MCP client that the user runs on their own computer operate the browser tab that the user connects, and tabs opened from it.
 
 **Permission justifications** (the dashboard asks for each):
 
 | Permission | Justification |
 |---|---|
-| `debugger` | Required to operate the connected tab: read its accessibility tree, take screenshots, and send clicks, typing and navigation through the Chrome DevTools Protocol. It is attached only to the tab the user explicitly connects and is detached on disconnect or when the local server goes away. |
-| `tabs` | Reads the connected tab's URL and title (shown in the popup and used to refuse pages Chrome does not allow) and finds the active tab so the popup can connect it. |
-| `storage` | Stores the AI-cursor on/off setting, the last-used local server port, and, in session storage, the connected tab so the link resumes after the service worker restarts. |
-| `alarms` | Wakes the service worker every 30 seconds while a tab is armed so it can reconnect to the local server after Chrome suspends the worker. |
-| Host permission `http://127.0.0.1/*` | Finds the user's local Jolt server by requesting `http://127.0.0.1:<port>/info` on ports 9470-9480. Loopback only; no external hosts are contacted. |
+| `debugger` | Required to operate the connected tab through the Chrome DevTools Protocol: read its accessibility tree (including embedded frames), take screenshots, read console messages and network requests, and send clicks, typing and navigation. It is attached only to the tab the user connects and to tabs opened from it or by the user's MCP client. It is released on disconnect or when the local server goes away. |
+| `tabs` | Reads the connected tab's URL and title (shown in the popup and used to refuse pages Chrome does not allow), finds the active tab so the popup can connect it, and opens, switches to and closes tabs opened from the connected tab or by the user's MCP client. |
+| `storage` | Stores the user's settings on their device: AI cursor on/off, server port, profile name and a random profile id, sites chosen for auto-connect, an optional pairing code, and whether the guide was shown. Session storage holds the connected tabs and server details so the link resumes after the service worker restarts. |
+| `alarms` | Wakes the service worker every 30 seconds while a tab is connected, so it can reconnect to the local server after Chrome suspends the worker. |
+| Host permission `http://127.0.0.1/*` | Used to find the user's local Jolt server by requesting `http://127.0.0.1:<port>/info` on ports 9470-9480. This is loopback only; no external hosts are contacted. |
 
 **Remote code:** *No, I am not using remote code.* (True: `scripts/package-extension.mjs` fails the build on `eval`,
 `new Function`, `importScripts` or remote scripts.)
