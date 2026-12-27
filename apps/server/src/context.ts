@@ -92,6 +92,35 @@ export class Context {
    */
   lastSnapshot: Partial<Record<"full" | "interactive", string>> = {};
 
+  /** The tab this context acts in; undefined = the profile's current tab. */
+  tab?: number;
+  private tabContexts = new Map<number, Context>();
+
+  /**
+   * The same profile and link, but acting in one named tab, with its own action queue and snapshot state,
+   * so work in different tabs runs at the same time while actions inside one tab stay in order.
+   */
+  forTab(tab: number): Context {
+    let c = this.tabContexts.get(tab);
+    if (!c) {
+      c = Object.create(this, {
+        tab: { value: tab },
+        lastSnapshot: { value: {}, writable: true },
+        writeTail: { value: Promise.resolve(), writable: true },
+      }) as Context;
+      this.tabContexts.set(tab, c);
+    }
+    return c;
+  }
+
+  private async sendIn(type: string, payload: unknown, options: { timeoutMs?: number }): Promise<unknown> {
+    const link = await this.requireLink();
+    if (this.tab !== undefined && !link.has("parallelTabs")) {
+      throw new BrowserMcpError("UNSUPPORTED", "The connected extension cannot act in a tab other than the current one.", type, "Update the Jolt extension, or use browser_tabs switch.");
+    }
+    return link.send(type, payload, { ...options, tab: this.tab });
+  }
+
   /** Set by the server so the error can name this project and port. */
   identity = "";
 
@@ -187,7 +216,7 @@ export class Context {
   ): Promise<SocketMessageMap[T]["response"]> {
     // Resolve the link when the call actually runs, not when it is queued: a write that waited its
     // turn across a reconnect must use the new link, not the dead one it saw at enqueue time.
-    const run = async () => (await this.requireLink()).send(type, payload, options);
+    const run = () => this.sendIn(type, payload, options);
     if (READ_ONLY.has(type)) {
       return (await run()) as SocketMessageMap[T]["response"];
     }
@@ -203,8 +232,7 @@ export class Context {
     payload: unknown,
     options: { timeoutMs?: number } = {},
   ): Promise<unknown> {
-    const link = await this.requireLink();
-    return link.send(type, payload, options);
+    return this.sendIn(type, payload, options);
   }
 
   async close() {

@@ -118,7 +118,7 @@ export class ExtensionLink {
   send(
     type: string,
     payload: unknown,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; tab?: number } = {},
   ): Promise<unknown> {
     if (this.isOpen && !this.authed) {
       return Promise.reject(
@@ -166,7 +166,7 @@ export class ExtensionLink {
         );
       }, timeoutMs);
       this.pending.set(id, { type, startedAt: now(), timer, resolve, reject });
-      const frame = JSON.stringify({ id, type, payload });
+      const frame = JSON.stringify({ id, type, payload, tab: options.tab });
       trace("ws.send", { type, requestId: id, bytes: Buffer.byteLength(frame) });
       this.ws.send(frame, (err) => {
         if (err) {

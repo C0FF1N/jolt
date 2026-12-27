@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { AXNode } from "./aria";
-import { type Cdp, HIT_TEST, PREPARE_TYPING, SET_PICKER_VALUE, VIEWPORT_AFTER_FRAME, WATCH_SCROLL, createHandlers, extractExpression, findTextExpression, pickHeaders, scrollFallback, settleExpression } from "./handlers";
+import { type Cdp, HIT_TEST, PREPARE_TYPING, SET_PICKER_VALUE, VIEWPORT_AFTER_FRAME, WATCH_SCROLL, createHandlers, extractExpression, findTextExpression, pickHeaders, scriptsLoading, scrollFallback, settleExpression } from "./handlers";
 
 const v = (value: unknown) => ({ type: "x", value });
 
@@ -318,6 +318,24 @@ describe("extension handlers", () => {
     expect(f.calls.some((c) => c.method === "Input.dispatchMouseEvent")).toBe(false);
   }, 5_000);
 
+  it("a disabled target is waited for, then clicked; one that stays disabled is an error", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    let looks = 0;
+    let enabledAfter = 3;
+    f.cdp.send = (async (m: string, p?: Record<string, any>) =>
+      String(p?.functionDeclaration).includes(":disabled") ? { result: { value: ++looks < enabledAfter } } : send(m, p)) as typeof f.cdp.send;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false });
+    await h.browser_snapshot({});
+    await h.browser_click({ ref: "e2" });
+    expect(looks).toBe(3);
+    const presses = () => f.calls.filter((c) => c.params?.type === "mousePressed").length;
+    expect(presses()).toBe(1);
+    enabledAfter = Infinity;
+    await expect(h.browser_click({ ref: "e2" })).rejects.toThrow(/disabled/);
+    expect(presses()).toBe(1);
+  }, 10_000);
+
   it("click_text keeps looking while a menu animates in", async () => {
     let tries = 0;
     const f = fakeCdp();
@@ -585,6 +603,10 @@ describe("refs, frames, dialogs, pointer (2026-12 field notes)", () => {
     f.cdp.send = (async (method: string) =>
       method === "Page.captureScreenshot" ? { data: png(800) } : { result: { value: { w: 800, painted: front > 0 } } }) as typeof f.cdp.send;
     const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], bringToFront: async () => void front++ });
+    f.cdp.tab = async () => ({ url: "http://t/", title: "T", active: false });
+    await h.browser_screenshot({});
+    expect(front).toBe(0); // a background tab must not take the user's tab away
+    f.cdp.tab = async () => ({ url: "http://t/", title: "T", active: true });
     await h.browser_screenshot({});
     await h.browser_screenshot({});
     expect(front).toBe(1);
@@ -606,6 +628,21 @@ describe("refs, frames, dialogs, pointer (2026-12 field notes)", () => {
       expect(sent).toEqual(["mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"]);
     }
   }, 15_000);
+
+  it("a click in a background tab does not wait for the move, nor bring the tab forward", async () => {
+    const f = fakeCdp();
+    const sent: string[] = [];
+    f.cdp.tab = async () => ({ url: "http://t/", title: "T", active: false });
+    f.cdp.send = ((_m: string, p?: Record<string, any>) => {
+      sent.push(p!.type);
+      return p!.type === "mouseMoved" ? new Promise(() => undefined) : Promise.resolve({});
+    }) as typeof f.cdp.send;
+    let front = 0;
+    const h = createHandlers({ cdp: f.cdp, consoleLog: () => [], showCursor: () => false, bringToFront: async () => void front++ });
+    await expect(h.browser_click_at({ x: 1, y: 1 })).resolves.toEqual({ x: 1, y: 1 });
+    expect(sent).toEqual(["mouseMoved", "mousePressed", "mouseReleased"]);
+    expect(front).toBe(0);
+  }, 1_000);
 
   it("an upload Chrome refuses names the setting to turn on", async () => {
     const f = fakeCdp();
@@ -643,6 +680,19 @@ function png(width: number): string {
   new DataView(b.buffer).setUint32(16, width);
   return btoa(String.fromCharCode(...b));
 }
+
+describe("scriptsLoading", () => {
+  const script = (timestamp: number, more = {}) => ({ type: "Script", timestamp, ...more });
+  it("holds until the new page's scripts are in and have been quiet", () => {
+    expect(scriptsLoading([], 1000, 1100)).toBe(true);
+    expect(scriptsLoading([], 1000, 1300)).toBe(false);
+    expect(scriptsLoading([script(1100)], 1000, 3000)).toBe(true);
+    expect(scriptsLoading([script(1100, { ms: 500 })], 1000, 1700)).toBe(true);
+    expect(scriptsLoading([script(1100, { ms: 500 })], 1000, 1900)).toBe(false);
+    expect(scriptsLoading([script(1100, { failed: "x" }), script(900), { type: "XHR", timestamp: 1200 }], 1000, 1900)).toBe(false);
+    expect(scriptsLoading([script(1100)], 1000, 11_100)).toBe(false); // an old page is never held up
+  });
+});
 
 describe("page scripts", () => {
   it("every generated page script is valid JavaScript", () => {

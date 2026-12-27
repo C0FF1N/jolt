@@ -18,7 +18,7 @@ byte-reproducible; its SHA-256 sits next to it). Assets are in [`assets/`](asset
 | Category | Developer Tools |
 | Language | English |
 | Store icon | `assets/icon-128.png` (96px artwork + 16px transparent padding, as Google specifies) |
-| Screenshots | `assets/screenshot-1.jpg` ... `screenshot-5.jpg` (1280x800, JPEG so there is no alpha channel) |
+| Screenshots | `assets/screenshot-1.jpg` ... `screenshot-5.jpg` (1280x800, JPEG so there is no alpha channel). In order: overview, "Your turn" card, record a macro, parallel tabs, private by design |
 | Small promo tile | `assets/promo-small-440x280.jpg` |
 | Marquee promo tile | `assets/promo-marquee-1400x560.jpg` (optional) |
 | Homepage URL | <https://github.com/C0FF1N/jolt> |
@@ -30,21 +30,24 @@ byte-reproducible; its SHA-256 sits next to it). Assets are in [`assets/`](asset
 Jolt lets MCP clients that can launch a local server, such as Claude Code and VS Code (Copilot agent mode), use your real browser: the one tab you choose, already logged in, on your own computer.
 
 HOW IT WORKS
-1. Install Jolt (this extension) and add the free, open-source Jolt server to your MCP client. It is one line, shown at github.com/C0FF1N/jolt.
+1. Install Jolt. A setup page opens with a prompt to copy: paste it into your AI app and it installs the free, open-source Jolt server for you. Manual steps are there too.
 2. Open a page, click the Jolt icon and press "Connect this tab".
-3. Ask your AI to work on the page: read it, click, type, fill forms, take screenshots, check the console.
+3. Ask your AI to work on the page: read it, click, type, fill forms, take screenshots, check the console. Once connected, Jolt shows how to use it and prompts to try.
 
 WHY JOLT
 • Visible: a cursor glides to every click, so you always see what the AI is doing. Turn it off any time.
 • Seamless: Claude Code and VS Code can run at the same time. Jolt finds each of them automatically.
 • Self-healing: restart your client and Jolt reconnects by itself, usually within a second.
 • Lean: a one-call batch tool, optional snapshot-free actions and bounded page snapshots.
+• Hands over when needed: for a sign-in, a code or a CAPTCHA, the AI shows a "Your turn" card in the page and waits until you press Done.
+• Learns by watching: do a task once while Jolt records it, and your AI can repeat it. Passwords are never saved.
+• Parallel: the AI can work in several tabs it opened at once, while your own tab stays in front.
 • Private: everything stays on your computer (127.0.0.1). No account, no telemetry, no remote code.
 • Open source (Apache-2.0): github.com/C0FF1N/jolt
 • You stay in control: nothing happens until you press Connect on a tab. Chrome shows its debugging notice while a tab is connected. Disconnect whenever you like.
 
 REQUIRES A COMPANION PROGRAM
-Jolt needs the Jolt MCP server (npm package "jolt-mcp", run with: npx -y jolt-mcp), which your MCP client launches for you. Without it the popup simply says "No MCP client yet".
+Jolt needs the Jolt MCP server: one file, jolt-server.mjs, from github.com/C0FF1N/jolt/releases, run with Node.js 22 or newer. Your MCP client launches it for you. Without it the popup simply says "No MCP client yet".
 
 IMPORTANT
 Connecting a tab lets your MCP client, and whatever AI service that client uses, read and control that tab. Only connect tabs you are comfortable sharing.
@@ -76,8 +79,11 @@ connected tab):
 
 - Website content: yes (page text and screenshots, sent only to the user's local server).
 - Web history: yes (URL and title of the connected tab).
+- User activity: yes, since 1.4.0. Only while the user records a macro (a card in the page says so), their clicks and typed
+  text in that tab are sent to the user's local server and saved in a file on their computer. Passwords, card fields and
+  one-time codes are replaced by placeholders inside the page and never saved.
 - Everything else (personally identifiable information, health, financial, authentication, personal communications,
-  location, user activity): not collected or stored by Jolt.
+  location): not collected or stored by Jolt.
 
 **Certifications** (all three can be ticked): not sold or transferred to third parties outside the approved use cases;
 not used or transferred for purposes unrelated to the single purpose; not used for creditworthiness or lending.
@@ -91,10 +97,10 @@ The popup shows a notice above the Connect button ("Connecting lets your AI clie
 
 > No account or login is needed. Jolt is inert until a local MCP server is running, which is the intended design.
 >
-> 1. Install the extension.
-> 2. Install Node.js 22+, then in a terminal run `npx -y jolt-mcp` and leave it running (it listens only on 127.0.0.1:9470).
+> 1. Install the extension. Its setup page opens; you can leave it open.
+> 2. Install Node.js 22+, download https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs and, in a terminal in that folder, run `node jolt-server.mjs`. Leave it running (it listens only on 127.0.0.1:9470).
 > 3. Open any https page, click the Jolt toolbar icon. The popup lists the detected server; press "Connect this tab".
->    The status becomes "Connected" and Chrome shows its "started debugging this browser" bar.
+>    The status becomes "Connected", the setup page comes forward with the guide (first time only), and Chrome shows its "started debugging this browser" bar.
 > 4. Press "Disconnect". The bar disappears. Stop the server and the popup returns to "No MCP client yet".
 >
 > A 60-second walkthrough video: <paste the unlisted video link here>.
@@ -108,7 +114,7 @@ the companion server.
 - [ ] Trader or non-trader declared (EU DSA). A **trader's legal name, phone and address are shown publicly**; read
       Google's definition and choose honestly for your situation. **Verify in the dashboard** whether the publisher
       display name may be the handle "C0FF1N"; Google did not document this.
-- [ ] `jolt-mcp` is published on npm (the reviewer steps above need it).
+- [ ] The GitHub release for this version is out and `jolt-server.mjs` downloads from it (the reviewer steps above need it).
 - [ ] GitHub repository is public and `PRIVACY.md` loads at the URL above.
 - [ ] `pnpm test` is green, `pnpm package:extension` passes, and the zip's version is higher than any version already
       uploaded.

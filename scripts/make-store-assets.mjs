@@ -7,6 +7,7 @@
 // The popup in the images is the REAL popup.html rendered against a stubbed chrome API
 // (store/templates/chrome-stub.js), so nothing on your machine (servers, tabs, accounts) appears.
 // Screenshots are JPEG so they carry no alpha channel, as the store's image guidance asks.
+import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,6 +19,23 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const out = path.join(root, "store/assets");
 mkdirSync(out, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The card Jolt shows in a page, from its own source. In the images it sits in a frame, where it normally stays away. */
+async function cards() {
+  const { build } = createRequire(path.join(root, "apps/extension/package.json"))("esbuild");
+  const { outputFiles } = await build({ entryPoints: [path.join(root, "apps/extension/src/handoff.ts")], bundle: true, write: false, format: "esm" });
+  const { handoffScript } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
+  const card = (record, message) => {
+    const src = handoffScript({ message, record, id: "store" });
+    const inFrame = src.replace("window !== window.top", "false");
+    if (inFrame === src) throw new Error("handoff.ts changed: the card's top-window check was not found");
+    return inFrame;
+  };
+  return {
+    turn: card(false, "Please sign in. I'll download this month's invoices after that."),
+    record: card(true, 'Do the task once from start to finish, then press Done. It will be saved as "monthly-report".'),
+  };
+}
 
 const FRAMES = [
   { hash: "s1", file: "screenshot-1.jpg", w: 1280, h: 800 },
@@ -32,6 +50,7 @@ const FRAMES = [
 const chrome = await launchChrome({ extensionDir: path.join(root, "apps/extension/dist") });
 try {
   const stub = readFileSync(path.join(root, "store/templates/chrome-stub.js"), "utf8");
+  const joltCards = `window.joltCards = ${JSON.stringify(await cards())}`;
   const template = pathToFileURL(path.join(root, "store/templates/frames.html")).href;
   for (const f of FRAMES) {
     const targetId = await chrome.openPage("about:blank");
@@ -40,6 +59,7 @@ try {
     await send("Page.enable");
     await send("Emulation.setDeviceMetricsOverride", { width: f.w, height: f.h, deviceScaleFactor: 1, mobile: false });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: stub }); // also reaches the popup iframe
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: joltCards });
     await send("Page.navigate", { url: `${template}#${f.hash}` });
     // The frame sets document.title = "ready" once the popup iframe reported its height.
     for (let i = 0; i < 80; i++) {

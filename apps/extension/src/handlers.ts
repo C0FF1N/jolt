@@ -1,5 +1,6 @@
 import { type AXNode, DEFAULT_LIMITS, type SnapshotLimits, buildSnapshot } from "./aria";
 import { type CursorMode, cursorExpression } from "./cursor";
+import type { HandoffResult } from "./handoff";
 import { resolveChord } from "./keys";
 
 /** The only browser surface the handlers need; implemented over chrome.debugger / chrome.tabs. */
@@ -8,7 +9,8 @@ export interface Cdp {
   send<T = any>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T>;
   /** Resolves with the next event named any of `methods` (for which `match` holds), or rejects after timeoutMs. */
   once(methods: string | string[], timeoutMs: number, match?: (params: any) => boolean, sessionId?: string): Promise<unknown>;
-  tab(): Promise<{ url: string; title: string }>;
+  /** `active` false: a background tab, which draws only about one frame a second. */
+  tab(): Promise<{ url: string; title: string; active?: boolean; loading?: boolean }>;
   /** Debugger sessions of out-of-process (cross-origin) iframes, parents before children. */
   frames?(): FrameSession[];
 }
@@ -24,6 +26,24 @@ export function dialogError(d: DialogInfo): Error {
   return new Error(
     `DIALOG_OPEN: the page opened ${what} dialog${msg}. The page is frozen until it is answered: call browser_dialog with accept true or false.`,
   );
+}
+
+const SCRIPTS_QUIET_MS = 250;
+const NEW_PAGE_MS = 10_000;
+
+/**
+ * A page that just opened is not ready for a click while its scripts are still arriving: a button may
+ * do nothing yet, or be a plain link that leads elsewhere. True until none has been loading for a moment.
+ */
+export function scriptsLoading(entries: Iterable<Pick<NetEntry, "type" | "timestamp" | "ms" | "failed">>, pageAt: number, now: number): boolean {
+  if (now - pageAt > NEW_PAGE_MS) return false;
+  let last = pageAt;
+  for (const e of entries) {
+    if (e.type !== "Script" || e.timestamp < pageAt) continue;
+    if (e.ms === undefined && e.failed === undefined) return true;
+    last = Math.max(last, e.timestamp + (e.ms ?? 0));
+  }
+  return now - last < SCRIPTS_QUIET_MS;
 }
 
 /** Response headers worth showing; cookies and credentials never leave the extension. */
@@ -134,7 +154,8 @@ export type TabRow = { id: number; title: string; url: string; current: boolean 
 /** Tabs the AI may use: the one the user connected plus tabs it opened itself. Nothing else is visible. */
 export type TabsApi = {
   list(): Promise<TabRow[]>;
-  open(url: string): Promise<TabRow>;
+  /** `background`: open it without making it the current tab (parallel work names it with `tab`). */
+  open(url: string, background: boolean): Promise<TabRow>;
   switchTo(id: number): Promise<TabRow>;
   close(id: number): Promise<void>;
 };
@@ -169,6 +190,8 @@ export type HandlerDeps = {
   /** Ask the user to approve a risky action (JOLT_POLICY=ask). Default: deny, so nothing slips through. */
   approve?: (summary: string) => Promise<boolean>;
   tabs?: TabsApi;
+  /** Hand the page to the user (see handoff.ts); resolves when they press Done, or with {waiting} after waitMs. */
+  handoff?: (o: { message: string; waitMs: number; record: boolean }) => Promise<HandoffResult>;
   limits?: Partial<SnapshotLimits>;
   /** Draw the visible AI cursor on click/hover. Defaults to on. */
   showCursor?: () => boolean;
@@ -198,13 +221,17 @@ const MAX_FRAMES = 10;
 const HIT_WAIT_MS = 1_500;
 /** How long click_text keeps looking for text that is not on screen yet (menus animating in). */
 const CLICK_TEXT_WAIT_MS = 1_500;
+/** How long a click waits for a disabled target to become usable (forms that enable Submit after validation). */
+const ENABLED_WAIT_MS = 5_000;
 const POLL_MS = 120;
 /** A target must stay put this long before it is clicked (smooth scrolling, layout shift). */
 const STILL_MS = 50;
 const MAX_VIEWPORT = 8_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** chrome.debugger rejects with an Error or a plain {message}. */
+const errorText = (e: unknown) => String((e as { message?: unknown } | undefined)?.message ?? e);
 /** Actions after which the next read settles first (see settle()). */
-const PAGE_CHANGING = [
+export const PAGE_CHANGING = [
   "browser_navigate", "browser_go_back", "browser_go_forward", "browser_click", "browser_click_text",
   "browser_click_ex", "browser_drag", "browser_type", "browser_select_option", "browser_upload_file",
   "browser_scroll", "browser_press_key", "browser_click_at", "browser_viewport",
@@ -226,12 +253,12 @@ const DRAG_STEPS = 8;
 
 /** Handlers that still work (or are needed) while a JavaScript dialog freezes the page. */
 const DIALOG_FREE = new Set([
-  "getUrl", "getTitle", "browser_dialog", "browser_get_console_logs", "browser_get_network", "browser_tabs", "browser_approval", "browser_wait",
+  "getUrl", "getTitle", "browser_dialog", "browser_get_console_logs", "browser_get_network", "browser_tabs", "browser_approval", "browser_wait", "browser_ask_user",
 ]);
 const MAX_REFS = 50_000;
 
 export function createHandlers({
-  cdp, consoleLog, networkLog = () => [], approve = async () => false, tabs, limits, showCursor = () => true,
+  cdp, consoleLog, networkLog = () => [], approve = async () => false, tabs, handoff, limits, showCursor = () => true,
   dialog = () => undefined, onDialog, nextRef, bringToFront = async () => undefined, resizePng,
 }: HandlerDeps) {
   /**
@@ -571,16 +598,42 @@ export function createHandlers({
     }
   }
 
+  const inBackground = async () => (await cdp.tab().catch(() => undefined))?.active === false;
+
   /**
    * Move to a point about to be clicked. Chrome stalls input for a window that is fully covered (another
    * profile's window came to the front) and the click after it is lost, so when the move is not
    * acknowledged, bring the window forward and move again before pressing.
+   * A background tab answers a move only with its next frame, up to 1 s later: there the press that
+   * follows pushes the move through in order, so do not wait for it (and never take the user's tab away).
    */
   async function moveTo(x: number, y: number, modifiers = 0): Promise<boolean> {
+    if (await inBackground()) {
+      cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", modifiers }).catch(() => undefined);
+      return true;
+    }
     if (await mouse("mouseMoved", x, y, { modifiers })) return true;
     await bringToFront().catch(() => undefined);
     return mouse("mouseMoved", x, y, { modifiers });
   }
+
+  /** A disabled control ignores input, so acting on it must never be reported as done. */
+  async function waitEnabled(el: Resolved): Promise<void> {
+    const end = Date.now() + ENABLED_WAIT_MS;
+    for (;;) {
+      const r = await callOn<{ result?: { value?: unknown } }>(el, { returnByValue: true, functionDeclaration: DISABLED_TEST }).catch(() => undefined);
+      if (r?.result?.value !== true) return;
+      if (Date.now() >= end) throw new Error(DISABLED_ERROR);
+      await sleep(POLL_MS);
+    }
+  }
+
+  /** Until the page has drawn two more frames (about 20 ms), or STILL_MS when it draws none. */
+  const nextFrames = (el: Resolved) =>
+    Promise.race([
+      sleep(STILL_MS),
+      callOn(el, { awaitPromise: true, functionDeclaration: TWO_FRAMES }).catch(() => sleep(STILL_MS)),
+    ]);
 
   /**
    * Where to click a ref: its centre, once nothing else sits on top of it there. While the page
@@ -590,13 +643,14 @@ export function createHandlers({
    */
   async function clickPoint(ref: string): Promise<{ x: number; y: number }> {
     const el = await resolve(ref);
+    await waitEnabled(el);
     const end = Date.now() + HIT_WAIT_MS;
     let recentred = false;
     for (;;) {
       let p = await center(el.backendNodeId);
       // Smooth-scroll sites are still gliding the element into view: wait until it stops moving.
       for (;;) {
-        await sleep(STILL_MS);
+        await nextFrames(el);
         const q = await center(el.backendNodeId);
         const still = Math.abs(q.x - p.x) < 1 && Math.abs(q.y - p.y) < 1;
         p = q;
@@ -739,9 +793,10 @@ export function createHandlers({
     browser_click_text: async ({ text, exact, nth }) => {
       if (typeof text !== "string" || text.trim() === "") throw new Error("`text` must be a non-empty string.");
       const index = Math.max(0, Math.floor(Number(nth) || 0));
-      type Hit = { x?: number; y?: number; count: number; blocked?: number; cover?: string };
+      type Hit = { x?: number; y?: number; count: number; blocked?: number; cover?: string; disabled?: boolean };
       // A menu opened by the previous action may still be animating in: keep looking briefly.
-      const end = Date.now() + CLICK_TEXT_WAIT_MS;
+      const start = Date.now();
+      const end = start + CLICK_TEXT_WAIT_MS;
       let hit: Hit | undefined;
       const find = (n: number, sid?: string) =>
         cdp
@@ -771,9 +826,10 @@ export function createHandlers({
         // Click only a match that has stopped moving and has nothing on top of it.
         const found = hit?.x !== undefined && hit.y !== undefined;
         const still = found && last?.x !== undefined && Math.abs(hit!.x! - last.x) < 1 && Math.abs(hit!.y! - last.y!) < 1;
-        if ((still && !hit!.cover) || Date.now() >= end) break;
+        const ready = found && !hit!.cover && !hit!.disabled;
+        if ((still && ready) || Date.now() >= (hit?.disabled ? start + ENABLED_WAIT_MS : end)) break;
         last = hit;
-        await sleep(found && !hit!.cover ? STILL_MS : POLL_MS);
+        await sleep(ready ? STILL_MS : POLL_MS);
       }
       if (!hit || hit.x === undefined || hit.y === undefined) {
         const frames = hit?.blocked
@@ -785,6 +841,7 @@ export function createHandlers({
             : `No visible element with text "${text}". Open the menu first, or take a screenshot to check the wording.${frames}`,
         );
       }
+      if (hit.disabled) throw new Error(DISABLED_ERROR);
       if (hit.cover) {
         throw new Error(`Found "${text}" but it cannot be clicked: ${hit.cover}. Scroll its list or close what is on top, then retry.`);
       }
@@ -868,6 +925,7 @@ export function createHandlers({
     },
     browser_type: async ({ ref, text, submit }) => {
       const el = await resolve(ref);
+      await waitEnabled(el);
       const { backendNodeId } = el;
       try {
         await cdp.send("DOM.focus", { backendNodeId: loc(backendNodeId).id }, el.sid);
@@ -914,6 +972,7 @@ export function createHandlers({
     browser_select_option: async ({ ref, values }) => {
       if (!Array.isArray(values)) throw new Error("`values` must be an array of strings.");
       const el = await resolve(ref);
+      await waitEnabled(el);
       const res = await callOn<{ result: { value?: { ok: boolean; missing?: string[] } } }>(
         el,
         {
@@ -1017,7 +1076,8 @@ export function createHandlers({
     },
     browser_wait_for: async ({ text, textGone, timeoutMs }) => {
       const limit = Math.max(100, Math.min(Number(timeoutMs) || 10_000, 60_000));
-      const expr = `new Promise((resolve, reject) => {
+      const end = Date.now() + limit;
+      const expr = (ms: number) => `new Promise((resolve, reject) => {
         const wantText = ${JSON.stringify(text ?? null)};
         const goneText = ${JSON.stringify(textGone ?? null)};
         const met = () => {
@@ -1028,21 +1088,30 @@ export function createHandlers({
         const done = (fn) => { obs.disconnect(); clearTimeout(timer); fn(); };
         const obs = new MutationObserver(() => { if (met()) done(() => resolve(true)); });
         obs.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
-        const timer = setTimeout(() => done(() => reject(new Error('timed out'))), ${limit});
+        const timer = setTimeout(() => done(() => reject(new Error('timed out'))), ${ms});
       })`;
-      const res = await cdp.send<{ exceptionDetails?: unknown }>("Runtime.evaluate", {
-        expression: expr,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-      if (res.exceptionDetails) {
-        const d = res.exceptionDetails as { exception?: { description?: string }; text?: string };
-        const detail = String(d.exception?.description ?? d.text ?? "");
+      for (;;) {
+        const detail = await cdp
+          .send<{ exceptionDetails?: { exception?: { description?: string }; text?: string } }>("Runtime.evaluate", {
+            expression: expr(Math.max(1, end - Date.now())),
+            awaitPromise: true,
+            returnByValue: true,
+          })
+          .then(
+            ({ exceptionDetails: d }) => d && String(d.exception?.description ?? d.text ?? ""),
+            (e) => {
+              // The page navigated under the wait (a login, a search): go on waiting on the new page.
+              if (/navigated|execution context|cannot find context/i.test(errorText(e))) return "navigated";
+              throw e;
+            },
+          );
+        if (detail === undefined) return;
         // Our own timer rejects with "timed out"; anything else means the page changed under us.
         if (/timed out/i.test(detail)) throw new Error("timed out");
-        throw new Error(
-          `The page changed while waiting (${detail.split("\n")[0] || "evaluation failed"}). Take a new snapshot and retry.`,
-        );
+        if (Date.now() >= end) {
+          throw new Error(`The page changed while waiting (${detail.split("\n")[0] || "evaluation failed"}). Take a new snapshot and retry.`);
+        }
+        await sleep(POLL_MS);
       }
     },
     browser_screenshot: async ({ maxWidth }) => {
@@ -1059,7 +1128,8 @@ export function createHandlers({
             .catch(() => undefined)
         )?.result?.value;
       let v = await frame();
-      if (v?.painted === false) {
+      // A background tab draws too rarely to pass this check, but the capture itself makes it draw.
+      if (v?.painted === false && !(await inBackground())) {
         // Covered or minimised window: Chrome stopped drawing it, so the image would be old or blank.
         await bringToFront().catch(() => undefined);
         v = await frame();
@@ -1122,7 +1192,7 @@ export function createHandlers({
           return tabs.list();
         case "open":
           if (!isWebUrl(p.url)) throw new Error("open needs an http(s) URL.");
-          return tabs.open(p.url);
+          return tabs.open(p.url, p.background === true);
         case "switch":
           if (id === undefined) throw new Error("switch needs a tabId.");
           return tabs.switchTo(id);
@@ -1133,6 +1203,12 @@ export function createHandlers({
         default:
           throw new Error(`Unknown tabs op "${String(p.op)}"`);
       }
+    },
+    browser_ask_user: async (p: Payload) => {
+      const message = typeof p.message === "string" ? p.message.trim().slice(0, 500) : "";
+      if (!message) throw new Error("`message` must say what the user should do.");
+      if (!handoff) throw new Error("Handing the page to the user is not available.");
+      return handoff({ message, waitMs: Math.max(0, Math.min(Number(p.waitMs) || 0, 600_000)), record: p.record === true });
     },
     browser_approval: async (p: Payload) => {
       const summary = typeof p.summary === "string" ? p.summary.slice(0, 200) : "";
@@ -1148,6 +1224,10 @@ export function createHandlers({
   };
 
   async function history(delta: -1 | 1) {
+    // Right after a click its page may still be opening: Back means back from that page, not from this one.
+    const until = Date.now() + NAV_TIMEOUT_MS;
+    await settle();
+    while (Date.now() < until && (await cdp.tab().catch(() => undefined))?.loading) await sleep(POLL_MS);
     const h = await cdp.send<{ currentIndex: number; entries: { id: number; url?: string }[] }>(
       "Page.getNavigationHistory",
     );
@@ -1291,6 +1371,20 @@ export function settleExpression(quietMs: number, maxMs: number): string {
   })`;
 }
 
+const TWO_FRAMES = "function(){ return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))); }";
+
+const DISABLED_ERROR = `The element is disabled, and stayed so for ${ENABLED_WAIT_MS / 1000} s; nothing was done. Fill in whatever the form still needs, then try again. If it only looks disabled, use browser_click_at.`;
+
+/** Runs on a click target: true when it, or the control or group it belongs to, is disabled. */
+export const DISABLED_TEST = `function() {
+  for (let n = this; n; n = n.parentNode || n.host) {
+    if (n.nodeType !== 1) continue;
+    if (n.matches(':disabled') || n.getAttribute('aria-disabled') === 'true') return true;
+    if (n.matches('button,a,input,select,textarea,[role=button],[role=link],[role=option],[role=menuitem],[role=tab]')) return false;
+  }
+  return false;
+}`;
+
 /**
  * Runs on the click target with the viewport point (x, y): "" when a click there reaches the
  * element (itself, a child, an ancestor or its label, across shadow roots), otherwise a short
@@ -1397,7 +1491,7 @@ export function findTextExpression(text: string, exact: boolean, nth: number): s
       x += fr.left + w.frameElement.clientLeft;
       y += fr.top + w.frameElement.clientTop;
     }
-    return { x, y, count: ranked.length, blocked, cover };
+    return { x, y, count: ranked.length, blocked, cover, disabled: (${DISABLED_TEST}).call(target) };
   })()`;
 }
 
@@ -1405,4 +1499,5 @@ export const CAPABILITIES = [
   "snapshotBundle", "waitFor", "scroll", "snapshotMode", "upload", "network", "extract", "pdf", "approval", "tabs", "drag",
   "pointer", "clickText", "screenshotScale", "frames", "dialog", "clickAt", "netBodies", "extractText",
   "viewport", "netFullUrl", "extractMedia", "clickAtImageWidth",
+  "parallelTabs", "askUser",
 ] as const;

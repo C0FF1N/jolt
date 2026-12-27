@@ -18,7 +18,7 @@ Build outputs:
 |---|---|
 | MCP server | `apps/server/dist/jolt-server.mjs` (single file, what npm ships; bin `jolt-mcp`) and `apps/server/dist/index.js` (dev/test build) |
 | MCP server (upstream baseline, for A/B) | `baseline/dist/index.js` |
-| **Chrome extension (load this folder)** | `apps/extension/dist/` (`manifest.json`, `background.js`, `popup.html`, `popup.css`, `popup.js`, `icons/`) |
+| **Chrome extension (load this folder)** | `apps/extension/dist/` (`manifest.json`, `background.js`, `popup.html`, `popup.css`, `popup.js`, `welcome.html`, `welcome.css`, `welcome.js`, `icons/`) |
 
 `pnpm -r build` runs each package's `build`: `tsup` for the servers, `node build.mjs` (esbuild) for the extension.
 

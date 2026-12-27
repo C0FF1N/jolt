@@ -45,6 +45,8 @@ export type Status = {
   nextRetryAt?: number;
   /** An action the AI wants to take that waits for the user (JOLT_POLICY=ask). */
   approval?: { id: string; summary: string };
+  /** A step the AI asked the user to do in the page (browser_ask_user). */
+  handoff?: string;
 };
 
 /** popup -> service worker */
@@ -55,7 +57,8 @@ export type Request =
   | { type: "connect"; tabId: number; port?: number; prefer?: number }
   | { type: "disconnect" }
   | { type: "retry" }
-  | { type: "approve"; id: string; ok: boolean };
+  | { type: "approve"; id: string; ok: boolean }
+  | { type: "handoff"; done: boolean };
 
 /** service worker -> popup (push) */
 export type Push = { type: "status"; status: Status };

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ServerInfo, Status } from "./types";
-import { clientRows, describe as view } from "./view-model";
+import { clientRows, describe as view, stageOf } from "./view-model";
 
 const NOW = 1_000_000;
 const site = { id: 5, url: "https://example.com/" };
@@ -124,5 +124,15 @@ describe("clientRows", () => {
     expect(rows.map((r) => r.port)).toEqual([9470, 9472]);
     expect(rows[0]).toMatchObject({ name: "Claude Code", current: true, selected: false, meta: ":9470" });
     expect(rows[1]).toMatchObject({ name: "VS Code", current: false, selected: true, meta: ":9472 · has a tab" });
+  });
+});
+
+describe("stageOf (welcome page)", () => {
+  it("goes from setup, to connect a tab, to the guide", () => {
+    expect(stageOf(base, [])).toBe("setup");
+    expect(stageOf(base, [server(9470, "claude-code")])).toBe("ready");
+    expect(stageOf({ ...base, state: "waiting" }, [])).toBe("setup");
+    // Linked wins even when a scan briefly finds nothing.
+    expect(stageOf({ ...base, state: "connected" }, [])).toBe("connected");
   });
 });

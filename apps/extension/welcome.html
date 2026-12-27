@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en" data-stage="setup">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Set up Jolt</title>
+  <link rel="icon" href="icons/icon-32.png">
+  <link rel="stylesheet" href="welcome.css">
+</head>
+<body>
+  <main>
+    <header class="top">
+      <svg class="logo" viewBox="0 0 36 36" aria-hidden="true">
+        <defs>
+          <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#DDFF6E"/>
+            <stop offset="1" stop-color="#7BF0B4"/>
+          </linearGradient>
+        </defs>
+        <rect width="36" height="36" rx="9" fill="url(#lg)"/>
+        <polygon points="19.5,6.5 8.6,20 17,20 15.6,29.5 27.4,15.6 18.6,15.6" fill="#0B0D10"/>
+      </svg>
+      <b>Jolt</b>
+    </header>
+
+    <div class="intro" aria-live="polite">
+      <h1 id="title">Connect Jolt to your AI app</h1>
+      <p id="sub">Jolt lets an AI app on this computer use one browser tab that you choose. First it needs the Jolt server, a small free program that runs on your computer.</p>
+    </div>
+
+    <div class="link" aria-hidden="true">
+      <div class="end"><strong id="app-name">Your AI app</strong><span id="app-state">Not found yet</span></div>
+      <div class="wire"><i></i><svg viewBox="0 0 36 36"><polygon points="19.5,6.5 8.6,20 17,20 15.6,29.5 27.4,15.6 18.6,15.6"/></svg><i></i></div>
+      <div class="end"><strong id="tab-name">Your tab</strong><span id="tab-state">Not connected</span></div>
+    </div>
+
+    <section id="setup">
+      <h2>Let your AI app set it up</h2>
+      <p>Paste this prompt into Claude Code, VS Code (Copilot agent mode), Cursor, Windsurf or another AI app that can run commands on this computer. AI chats that run only on a website can't use Jolt.</p>
+      <div class="copyable">
+        <pre id="setup-prompt" data-text tabindex="0" aria-label="Setup prompt">Set up the Jolt MCP server on this computer so you can use a tab in my Chrome browser.
+
+1. Run "node --version". Jolt needs Node.js 22 or newer. If it is missing or older, tell me how to install it from nodejs.org and stop there.
+2. Download https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs into a folder named .jolt in my home folder. Replace the file if it is already there.
+3. Run "node &lt;full path to jolt-server.mjs&gt; --version". It should print a version number.
+4. Add it to this app as a local (stdio) MCP server named "jolt", for all my projects. The command is "node" and its only argument is the full path to jolt-server.mjs. In Claude Code, use: claude mcp add --scope user jolt -- node "&lt;full path&gt;". In other apps, edit the MCP settings file and keep the servers that are already in it. If "jolt" is already there, update that entry.
+5. Tell me how to restart or reload this app so the server starts. Then remind me to open a website, click the Jolt icon in Chrome and press "Connect this tab".</pre>
+        <button class="btn primary" type="button">Copy setup prompt</button>
+      </div>
+      <p class="note">When it finishes, restart your AI app. This page updates by itself once the server is running. To update the server later, use the same prompt again.</p>
+
+      <h2>Or set it up yourself</h2>
+      <ol class="steps">
+        <li>
+          <h3>Install Node.js 22 or newer</h3>
+          <p>Get it from <a href="https://nodejs.org" target="_blank" rel="noreferrer">nodejs.org</a>. Run <code>node --version</code> to check what you have.</p>
+        </li>
+        <li>
+          <h3>Download the Jolt server</h3>
+          <p class="os-win">Run this in PowerShell:</p>
+          <p class="os-unix">Run this in a terminal:</p>
+          <div class="copyable os-win">
+            <pre data-text tabindex="0" aria-label="Download command">curl.exe -fL --create-dirs -o "$HOME\.jolt\jolt-server.mjs" https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs</pre>
+            <button class="btn" type="button">Copy command</button>
+          </div>
+          <div class="copyable os-unix">
+            <pre data-text tabindex="0" aria-label="Download command">curl -fL --create-dirs -o "$HOME/.jolt/jolt-server.mjs" https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs</pre>
+            <button class="btn" type="button">Copy command</button>
+          </div>
+        </li>
+        <li>
+          <h3>Add it to your AI app</h3>
+          <p>Claude Code:</p>
+          <div class="copyable os-win">
+            <pre data-text tabindex="0" aria-label="Claude Code command">claude mcp add --scope user jolt -- node "$HOME\.jolt\jolt-server.mjs"</pre>
+            <button class="btn" type="button">Copy command</button>
+          </div>
+          <div class="copyable os-unix">
+            <pre data-text tabindex="0" aria-label="Claude Code command">claude mcp add --scope user jolt -- node "$HOME/.jolt/jolt-server.mjs"</pre>
+            <button class="btn" type="button">Copy command</button>
+          </div>
+          <p>VS Code, in <code>mcp.json</code> (run “MCP: Open User Configuration”). Put your own home folder in the path:</p>
+          <div class="copyable">
+            <pre data-text tabindex="0" aria-label="VS Code settings">{ "servers": { "jolt": { "type": "stdio", "command": "node", "args": ["<span class="home">/Users/YOUR_NAME</span>/.jolt/jolt-server.mjs"] } } }</pre>
+            <button class="btn" type="button">Copy settings</button>
+          </div>
+          <p>Cursor, Windsurf, Claude Desktop and most others, in their MCP settings file:</p>
+          <div class="copyable">
+            <pre data-text tabindex="0" aria-label="MCP settings for other apps">{ "mcpServers": { "jolt": { "command": "node", "args": ["<span class="home">/Users/YOUR_NAME</span>/.jolt/jolt-server.mjs"] } } }</pre>
+            <button class="btn" type="button">Copy settings</button>
+          </div>
+        </li>
+        <li>
+          <h3>Restart your AI app</h3>
+          <p>It starts the Jolt server for you from then on.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section id="connect">
+      <h2>Connect a tab</h2>
+      <ol class="steps">
+        <li><h3>Open the website you want your AI to use</h3><p>Sign in first if it needs an account.</p></li>
+        <li><h3>Click the Jolt icon in Chrome's toolbar</h3><p>If you can't see it, click the puzzle piece and pin Jolt.</p></li>
+        <li><h3>Press “Connect this tab”</h3><p>Your AI app can then read and control that tab, so only connect tabs you are happy to share with it.</p></li>
+      </ol>
+    </section>
+
+    <section id="guide">
+      <h2>How to use it</h2>
+      <ul class="plain">
+        <li><h3>Ask in your AI app</h3><p>Go back to the app and describe the job in plain words. Start with “Use Jolt” if it doesn't pick up the browser by itself.</p></li>
+        <li><h3>Watch it work</h3><p>A cursor shows every click in the tab. Chrome's “started debugging this browser” bar is normal while a tab is connected.</p></li>
+        <li><h3>Change tabs</h3><p>Go to the other tab, click the Jolt icon and press “Move to this tab”.</p></li>
+        <li><h3>Stop at any time</h3><p>Click the Jolt icon and press “Disconnect”. Your AI app loses access to the tab straight away.</p></li>
+      </ul>
+
+      <h2>Things to try</h2>
+      <p>Copy a prompt, change the details and paste it into your AI app.</p>
+
+      <h3 class="group">Everyday work</h3>
+      <ul class="cases">
+        <li class="copyable"><h4>Fill in a long form</h4><p data-text>Use Jolt to fill in the form in my tab with the details below. Don't submit it. Stop so I can check it first. Details: </p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Turn a web table into a spreadsheet</h4><p data-text>Use Jolt to read the table in my tab, including every page of results, and save it as a CSV file.</p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Get answers from a dashboard</h4><p data-text>Use Jolt to look at the dashboard in my tab. Tell me what changed most compared with last month, and show the numbers you used.</p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Compare options</h4><p data-text>Use Jolt to open the first five results in my tab. Compare them in a table with price, rating, delivery time and the main drawback of each.</p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Save a routine</h4><p data-text>Use Jolt to go to this month's report in my tab and save it as a PDF. Then save those steps as a macro called "monthly report" so you can run it again.</p><button class="btn" type="button">Copy prompt</button></li>
+      </ul>
+
+      <h3 class="group">Building websites</h3>
+      <ul class="cases">
+        <li class="copyable"><h4>Find out why a page is broken</h4><p data-text>Use Jolt to reload the page in my tab. Check the console and network requests for errors, find the cause in this project and fix it.</p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Check the phone layout</h4><p data-text>Use Jolt to view the page in my tab at phone and tablet size. Take screenshots, list anything cut off, overlapping or too small to tap, then reset the size.</p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Test a sign-up or checkout</h4><p data-text>Use Jolt to go through the sign-up flow in my tab as a new user with test data. Try empty and wrong values too. Report each problem with the steps to repeat it.</p><button class="btn" type="button">Copy prompt</button></li>
+        <li class="copyable"><h4>Review a page before launch</h4><p data-text>Use Jolt to review the page in my tab. List spelling mistakes, broken images, links that go nowhere and buttons or fields without a clear label.</p><button class="btn" type="button">Copy prompt</button></li>
+      </ul>
+    </section>
+
+    <footer>
+      <button id="toggle-setup" class="btn" type="button" aria-expanded="false" aria-controls="setup">Set up another AI app</button>
+      <p>Jolt runs on this computer, has no account and collects no data. What your AI app reads in the tab goes to that app and is covered by its own privacy terms. <a href="https://github.com/C0FF1N/jolt#readme" target="_blank" rel="noreferrer">Read the documentation</a> or <a href="https://github.com/C0FF1N/jolt/issues" target="_blank" rel="noreferrer">report a problem</a>.</p>
+    </footer>
+    <p class="sr" id="copied" role="status"></p>
+  </main>
+  <script src="welcome.js"></script>
+</body>
+</html>
