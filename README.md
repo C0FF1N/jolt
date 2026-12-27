@@ -6,7 +6,7 @@ Claude Code, VS Code and other MCP clients drive the one tab you choose: visible
 <p align="center">
   <a href="https://github.com/C0FF1N/jolt/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/C0FF1N/jolt/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
-  <a href="https://www.npmjs.com/package/jolt-mcp"><img alt="npm" src="https://img.shields.io/npm/v/jolt-mcp"></a>
+  <a href="https://github.com/C0FF1N/jolt/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/C0FF1N/jolt"></a>
 </p>
 
 <p align="center"><img src="store/assets/screenshot-1.jpg" alt="The Jolt popup, connected to Claude Code" width="760"></p>
@@ -57,9 +57,10 @@ browser session you are already logged into. Nothing leaves your computer except
 | `browser_click_at` | Click a point of the last screenshot (asks first under `JOLT_POLICY=ask`). |
 | `browser_viewport` | Show the tab at a phone or tablet size (`width`, `height`, `mobile`), then `reset`. |
 | `browser_dialog` | Answer an alert/confirm/prompt/"Leave site?" dialog; while one is open other tools fail at once with `DIALOG_OPEN`. |
-| `browser_batch` | Several actions in one call, with a result per action. |
-| `browser_macro` | Save a routine under a name (`save`), run it with new values (`run`), `list`, `delete`. Elements are found by role/text at run time; use `{{var}}` for values such as passwords instead of saving them. |
-| `browser_tabs` | `list`, `open`, `switch`, `close`. Only the tab you connected plus tabs the AI opened itself are visible; it can never see or touch your other tabs, and it cannot close the one you connected. |
+| `browser_batch` | Several actions in one call, with a result per action. Can branch (`if`), loop (`repeat`) and read data (`extract`). |
+| `browser_ask_user` | Hand the tab to you for a sign-in, a code or a CAPTCHA, and wait until you press Done. |
+| `browser_macro` | Save a routine under a name (`save`), or `record` it by doing it once yourself; run it with new values (`run`), `list`, `delete`. Elements are found by role/text at run time; use `{{var}}` for values such as passwords instead of saving them. |
+| `browser_tabs` | `list`, `open`, `switch`, `close`. With `background: true` and `tab: <id>` on the other tools, several agents can work in their own tabs at once. Only the tab you connected plus tabs the AI opened itself are visible; it can never see or touch your other tabs, and it cannot close the one you connected. |
 | `browser_extract` | Tables (headers + rows), links, JSON-LD, or the text of every element matching a selector, straight from the page; far cheaper than reading a snapshot. |
 | `browser_get_network` | Recent requests (`#id`, method, URL, type, status, ms); `includeHeaders` adds response headers (no cookies or credentials); `responseOf` returns one body (100 KB cap, sign-in/token requests refused). Token-like query values are masked. |
 | `browser_save_pdf` | Print the page to a PDF in `JOLT_OUTPUT_DIR` (default: temp folder `jolt-output`). |
@@ -76,23 +77,40 @@ You need Node 22+ and Chrome.
 unpacked: download `jolt-extension-<version>.zip` from the [latest release](../../releases/latest), unzip it, then
 `chrome://extensions` → **Developer mode** → **Load unpacked**.
 
-**2. The server.** Add it to your MCP client:
+**2. The server.** Easiest: paste this into your AI app (Claude Code, VS Code agent mode, Cursor, Windsurf...). The
+extension's setup page, which opens after you install it, has a fuller version with a copy button.
+
+```text
+Set up the Jolt MCP server: check that Node.js 22+ is installed, download
+https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs
+to .jolt/jolt-server.mjs in my home folder, then register it in this app as a stdio MCP server named "jolt"
+(command "node", argument: the full path to that file). Keep my other MCP servers. Then tell me how to restart.
+```
+
+By hand, download the server (it is one file):
 
 ```bash
-# Claude Code (all your projects)
-claude mcp add --scope user jolt -- npx -y jolt-mcp
+# macOS, Linux
+curl -fL --create-dirs -o "$HOME/.jolt/jolt-server.mjs" https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs
 
-# Claude Code on native Windows needs the cmd /c wrapper for npx servers
-claude mcp add --scope user jolt -- cmd /c npx -y jolt-mcp
+# Windows (PowerShell)
+curl.exe -fL --create-dirs -o "$HOME\.jolt\jolt-server.mjs" https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs
 ```
 
-VS Code (`.vscode/mcp.json`, or your user-level `mcp.json`):
+Then add it to your client. Claude Code, for all your projects:
+
+```bash
+claude mcp add --scope user jolt -- node "$HOME/.jolt/jolt-server.mjs"
+```
+
+VS Code (`.vscode/mcp.json`, or your user-level `mcp.json`), with your own home folder in the path:
 
 ```json
-{ "servers": { "jolt": { "type": "stdio", "command": "npx", "args": ["-y", "jolt-mcp"] } } }
+{ "servers": { "jolt": { "type": "stdio", "command": "node", "args": ["/Users/YOU/.jolt/jolt-server.mjs"] } } }
 ```
 
-Any other client: command `npx`, arguments `-y jolt-mcp`. Jolt is tested with Claude Code; VS Code and other clients
+Any other client: command `node`, with the full path to `jolt-server.mjs` as its only argument. To update the server,
+download the file again and restart the client. Jolt is tested with Claude Code; VS Code and other clients
 use their standard MCP stdio configuration, shown above.
 
 **3. Connect.** Open the page you want automated, click the Jolt icon, press **Connect this tab**. Chrome shows its

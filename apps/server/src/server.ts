@@ -10,7 +10,7 @@ import {
 
 import { Hub } from "@/hub";
 import { ExtensionLink } from "@/transport/link";
-import { PROFILE_ARG } from "@/tools/profiles";
+import { PROFILE_ARG, TAB_ARG } from "@/tools/profiles";
 import { BrowserMcpError } from "@/errors";
 import type { Resource } from "@/resources/resource";
 import type { Tool, ToolResult } from "@/tools/tool";
@@ -28,11 +28,15 @@ export function sessionCode(rand: () => number = Math.random): string {
 /** An extension that has not said hello by then is an older one: link it as the "default" profile. */
 const NO_HELLO_MS = 1_000;
 
-/** Every tool (except the profile list itself) takes an optional `profile`; tools never see it. */
+/** These work on the session or the profile, not on one page. */
+const NO_TAB = new Set(["browser_tabs", "browser_guide"]);
+
+/** Every tool (except the profile list itself) takes an optional `profile` and `tab`; tools never see them. */
 function withProfileArg(schema: Tool["schema"]): Tool["schema"] {
-  const input = schema.inputSchema as { properties?: Record<string, unknown> };
+  // "$schema" is the same on every tool and tells the model nothing: leave it out of its context.
+  const { $schema: _, ...input } = schema.inputSchema as { $schema?: string; properties?: Record<string, unknown> };
   if (schema.name === "browser_profiles" || typeof input.properties !== "object") return schema;
-  return { ...schema, inputSchema: { ...input, properties: { ...input.properties, profile: PROFILE_ARG } } as Tool["schema"]["inputSchema"] };
+  return { ...schema, inputSchema: { ...input, properties: { ...input.properties, ...(NO_TAB.has(schema.name) ? {} : { tab: TAB_ARG }), profile: PROFILE_ARG } } as Tool["schema"]["inputSchema"] };
 }
 
 type Options = {
@@ -149,10 +153,14 @@ export async function createServerWithTools(options: Options): Promise<Server> {
         };
       }
 
-      const { profile, ...args } = (request.params.arguments ?? {}) as Record<string, unknown>;
-      const context = hub.pick(typeof profile === "string" ? profile : undefined);
+      const { profile, tab, ...args } = (request.params.arguments ?? {}) as Record<string, unknown>;
+      let context = hub.pick(typeof profile === "string" ? profile : undefined);
       let result: ToolResult;
       try {
+        if (tab !== undefined && !NO_TAB.has(toolName)) {
+          if (!Number.isInteger(tab)) throw new BrowserMcpError("INVALID_ARGUMENT", "`tab` must be a tab id from browser_tabs.", toolName);
+          context = context.forTab(tab as number);
+        }
         result = await tool.handle(context, args);
       } catch (error) {
         result = errorResult(error);

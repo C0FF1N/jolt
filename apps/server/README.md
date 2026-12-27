@@ -8,23 +8,40 @@ and visibly, through the Jolt Chrome extension. Everything stays on your compute
 
 1. Install the **[Jolt extension from the Chrome Web Store](https://chromewebstore.google.com/detail/cgbodbcoccdflknmaoekhblhjlkaijcb)** (or load it unpacked from the
    [releases](https://github.com/C0FF1N/jolt/releases)).
-2. Register this server with your MCP client:
+2. Set up this server. Easiest: paste this into your AI app (Claude Code, VS Code agent mode, Cursor, Windsurf...) and let it do the work. The
+   extension's setup page, which opens after you install it, has a fuller version with a copy button.
+
+   ```text
+   Set up the Jolt MCP server: check that Node.js 22+ is installed, download
+   https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs
+   to .jolt/jolt-server.mjs in my home folder, then register it in this app as a stdio MCP server named "jolt"
+   (command "node", argument: the full path to that file). Keep my other MCP servers. Then tell me how to restart.
+   ```
+
+   By hand, download the server (it is one file):
 
    ```bash
-   # Claude Code (all your projects)
-   claude mcp add --scope user jolt -- npx -y jolt-mcp
+   # macOS, Linux
+   curl -fL --create-dirs -o "$HOME/.jolt/jolt-server.mjs" https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs
 
-   # Claude Code on native Windows needs the cmd /c wrapper for npx servers
-   claude mcp add --scope user jolt -- cmd /c npx -y jolt-mcp
+   # Windows (PowerShell)
+   curl.exe -fL --create-dirs -o "$HOME\.jolt\jolt-server.mjs" https://github.com/C0FF1N/jolt/releases/latest/download/jolt-server.mjs
    ```
 
-   VS Code (`.vscode/mcp.json` or your user `mcp.json`):
+   Then add it to your client. Claude Code, for all your projects:
+
+   ```bash
+   claude mcp add --scope user jolt -- node "$HOME/.jolt/jolt-server.mjs"
+   ```
+
+   VS Code (`.vscode/mcp.json`, or your user-level `mcp.json`), with your own home folder in the path:
 
    ```json
-   { "servers": { "jolt": { "type": "stdio", "command": "npx", "args": ["-y", "jolt-mcp"] } } }
+   { "servers": { "jolt": { "type": "stdio", "command": "node", "args": ["/Users/YOU/.jolt/jolt-server.mjs"] } } }
    ```
 
-   Any other client: command `npx`, args `-y jolt-mcp`.
+   Any other client: command `node`, with the full path to `jolt-server.mjs` as its only argument. To update the server,
+   download the file again and restart the client.
 3. Open the page you want automated, click the Jolt icon and press **Connect this tab**.
 
 Requires Node 22 or newer. Several clients can run at once; each server takes the first free port in 9470-9480 and the

@@ -140,3 +140,11 @@ export function clientRows(servers: ServerInfo[], status: Status, selectedPort: 
       };
     });
 }
+
+/** Which part of welcome.html to show: install the server, connect a tab, or how to use it. */
+export type Stage = "setup" | "ready" | "connected";
+
+export function stageOf(status: Status, servers: ServerInfo[]): Stage {
+  if (status.state === "connected") return "connected";
+  return servers.length > 0 ? "ready" : "setup";
+}

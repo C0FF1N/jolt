@@ -1,6 +1,6 @@
 # Jolt privacy policy
 
-_Last updated: 2026-12-17_
+_Last updated: 2026-12-27_
 
 Jolt (the Chrome extension) and `jolt-mcp` (its companion server) are open-source software by C0FF1N.
 
@@ -40,12 +40,14 @@ comfortable sharing with that client.
 On your device only:
 
 - settings in `chrome.storage.local`: whether the AI cursor is shown, the last server port used, an optional fixed
-  port you typed, the profile name you chose, a random profile id, sites you chose to auto-connect, and an optional
-  pairing code;
-- the connected tab's id, the local server's port and MCP client name, and the time the link last changed, in
+  port you typed, the profile name you chose, a random profile id, sites you chose to auto-connect, an optional
+  pairing code, and whether the setup page has already shown you the guide;
+- the ids of the connected tab and the tabs opened from it, the local server's port and MCP client name, and the time the link last changed, in
   `chrome.storage.session`, which Chrome erases when the browser closes.
 
-Nothing is synced or uploaded. The server keeps nothing on disk unless you switch on its optional trace log
+Nothing is synced or uploaded. The server saves the macros you or your AI create in `~/.jolt/macros.json`. When you record
+one, that file holds the text you typed, except passwords, card details and one-time codes, which are never saved; your AI is
+told only how long the text was. The server keeps nothing else on disk unless you switch on its optional trace log
 (`JOLT_TRACE_FILE`), which records only timings and sizes, never page content.
 
 ## Why each permission is needed

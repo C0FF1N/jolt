@@ -174,3 +174,75 @@ describe("batch: find and ms (1.2.0)", () => {
     await expect(runBatch(ctx, [{ action: "wait", time: 2500 }], { onError: "stop", timeoutMs: 5000 })).rejects.toThrow(/in seconds/);
   });
 });
+
+/** A page with "Next" enabled for the first `pages - 1` reads; interactive snapshots come from sendCustom. */
+function pagedContext(pages: number, appearsAfter = 0) {
+  let page = 1;
+  let looks = 0;
+  const typed: string[] = [];
+  const ctx = {
+    lastSnapshot: {},
+    requireLink: async () => ({ has: () => true }),
+    async sendSocketMessage(type: string, payload: { text?: string }) {
+      if (type === "browser_click") page++;
+      if (type === "browser_type") typed.push(payload.text ?? "");
+      return undefined;
+    },
+    async sendCustom(type: string) {
+      if (type === "browser_extract") return [`page ${page}`];
+      if (type === "browser_wait_for") throw new BrowserMcpError("TIMEOUT", "timed out", type);
+      if (++looks <= appearsAfter) return { url: "", title: "", snapshot: "- document" };
+      return { url: "", title: "", snapshot: `- button "Next steps" [ref=e1]\n- button "Next" [ref=e2]${page >= pages ? " [disabled]" : ""}\n- textbox "Q" [ref=e3]` };
+    },
+  } as unknown as Context;
+  return { ctx, typed, page: () => page };
+}
+const run = (ctx: Context, actions: unknown[]) => runBatch(ctx, actions, { onError: "stop", timeoutMs: 10_000 });
+const next = { find: { role: "button", text: "next" } };
+
+describe("batch control flow", () => {
+  it("repeats while an enabled element is there and returns what it read", async () => {
+    const { ctx } = pagedContext(3);
+    const out = await run(ctx, [{ action: "repeat", while: next, steps: [{ action: "extract", kind: "text" }, { action: "click", ...next }] }]);
+    expect(out.results[0]).toMatchObject({ status: "ok", message: "Repeated 2 time(s)", data: [["page 1"], ["page 2"]] });
+  });
+
+  it("fills {{item}}, and takes the else branch when the condition fails", async () => {
+    const { ctx, typed } = pagedContext(1);
+    const out = await run(ctx, [
+      { action: "repeat", items: ["a", "{{item}}"], steps: [{ action: "type", find: { role: "textbox" }, text: "{{item}}!" }] },
+      { action: "if", text: "nope", then: [{ action: "press_key", key: "A" }], else: [{ action: "type", find: { role: "textbox" }, text: "else" }] },
+    ]);
+    expect(out.ok).toBe(true);
+    expect(typed).toEqual(["a!", "{{item}}!", "else"]);
+  });
+
+  it("waits for an element that is not there yet", async () => {
+    const { ctx, page } = pagedContext(2, 3);
+    expect((await run(ctx, [{ action: "click", ...next }])).ok).toBe(true);
+    expect(page()).toBe(2);
+  });
+
+  it("looks again when the page swaps the element it had found, but not after other errors", async () => {
+    const { ctx, page } = pagedContext(9);
+    const send = ctx.sendSocketMessage.bind(ctx);
+    const errors = ['Element ref "e2" is no longer on the page.', "Chrome said no"];
+    ctx.sendSocketMessage = (async (type: never, payload: never) => {
+      const e = errors.shift();
+      if (e) throw new BrowserMcpError("EXTENSION_ERROR", e, type);
+      return send(type, payload);
+    }) as typeof ctx.sendSocketMessage;
+    expect((await run(ctx, [{ action: "click", ...next }])).results[0].error?.message).toBe("Chrome said no");
+    expect((await run(ctx, [{ action: "click", ...next }])).ok).toBe(true);
+    expect(page()).toBe(2);
+  });
+
+  it("checks nested steps, depth and targets before running anything", async () => {
+    const { ctx, page } = pagedContext(3);
+    const deep = (n: number): unknown => (n ? { action: "repeat", times: 1, steps: [deep(n - 1)] } : { action: "press_key", key: "A" });
+    await expect(run(ctx, [{ action: "click", ...next }, { action: "if", ...next, then: [{ action: "bogus" }] }])).rejects.toThrow(/actions\[1\]\.then\[0\]/);
+    await expect(run(ctx, [{ action: "repeat", steps: [{ action: "press_key", key: "A" }] }])).rejects.toThrow(/needs times/);
+    await expect(run(ctx, [deep(4)])).rejects.toThrow(/nested 3 deep/);
+    expect(page()).toBe(1);
+  });
+});

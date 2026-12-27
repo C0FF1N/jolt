@@ -18,6 +18,8 @@ Jolt server and comparing their `tools/list` output.
 | `browser_navigate`, `_go_back`, `_go_forward`, `_click`, `_hover`, `_type`, `_select_option` | optional `snapshot: "full" \| "none"` | `full` = identical to upstream (status text and/or snapshot). `none` returns only the status line. |
 | `browser_snapshot` | optional `maxChars` (int ≥ 0), `offset` (int ≥ 0) | `maxChars` defaults to `JOLT_MAX_SNAPSHOT_CHARS` or 200 000; larger pages are truncated **with an explicit note and an `offset` to continue** (upstream returned everything). `0` = unlimited. |
 | new tool `browser_wait_for` | `text`, `textGone`, `timeoutMs` | Event-driven wait; needs an extension that advertises `waitFor`, otherwise returns an `UNSUPPORTED` error. |
+| new tool `browser_ask_user` | `message`, `waitSeconds` | Shows a card in the tab; returns when the user presses Done or Cancel, or says they are not finished yet. |
+| every page tool | `tab` | Act in one of Jolt's tabs without switching to it. |
 | new tool `browser_batch` | `actions[1..20]`, `onError`, `timeoutMs`, `finalSnapshot` | Sequential, validated up front; returns JSON with one `{index, action, status: ok\|failed\|skipped, …}` per action. |
 
 Output text of the existing tools is byte-for-byte what upstream produced when `snapshot` is omitted and the

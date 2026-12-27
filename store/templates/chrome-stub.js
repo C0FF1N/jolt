@@ -6,7 +6,7 @@
   const scenario = location.hash.slice(1) || "connected";
   const now = Date.now();
   const srv = (port, client, connected, startedAt) => ({
-    name: "Jolt", version: "1.0.0", protocolVersion: 2, pid: port, port, startedAt, client, connected,
+    name: "Jolt", version: "1.4.0", protocolVersion: 2, pid: port, port, startedAt, client, connected,
   });
   const claude = srv(9470, "claude-code", false, now - 600000);
   const vscode = srv(9471, "vscode", false, now - 300000);
@@ -28,7 +28,7 @@
     runtime: {
       sendMessage: async (m) => respond(m),
       onMessage: { addListener() {} },
-      getManifest: () => ({ version: "1.0.0" }),
+      getManifest: () => ({ version: "1.4.0" }),
     },
     tabs: { query: async () => [tab], get: async () => tab },
     storage: { local: { get: async () => ({ showCursor: true }), set: async () => {} } },

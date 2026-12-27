@@ -6,7 +6,7 @@ Jolt gives software on your computer control of a browser tab you connect, so se
 
 **Please do not open a public issue.** Use GitHub's private reporting: on the repository, open the **Security** tab and
 choose **Report a vulnerability**. Include what you found, how to reproduce it, and the version (shown in the extension
-popup and by `npx jolt-mcp --version`).
+popup and by `node jolt-server.mjs --version`).
 
 You can expect an acknowledgement within 7 days and a status update within 14 days. This is a one-maintainer project, so
 fixes follow as quickly as is realistic; critical issues come first. Please give a reasonable time to fix before any
@@ -14,7 +14,7 @@ public disclosure; credit is given if you want it.
 
 ## Supported versions
 
-Only the latest 1.x release of the extension and the `jolt-mcp` package receives fixes.
+Only the latest 1.x release of the extension and the server (`jolt-server.mjs`) receives fixes.
 
 ## Scope
 

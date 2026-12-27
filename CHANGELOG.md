@@ -3,7 +3,61 @@
 All notable changes to Jolt are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com) and the
 project uses [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-27
+
+### Added
+
+- **`browser_ask_user { message, waitSeconds? }`**: hands the tab to you for a step only you should do (sign-in, two-factor
+  code, CAPTCHA). A card in the page (and the popup) shows the message with Done and Cancel; the AI waits and cannot act in
+  that tab meanwhile.
+- **`browser_macro { op: "record", name }`**: do a task once in the tab, press Done, and Jolt saves your clicks and typing as a
+  macro. Passwords, card fields and one-time codes become `{{placeholders}}` before they leave the page.
+- **Loops and conditions in `browser_batch` and macros**: `repeat` (`times`, `items` with `{{item}}`, or `while`), `if`/`else`, and
+  an `extract` step, so one call can read every page of a list. Still no arbitrary JavaScript; everything is checked before
+  anything runs.
+- **Parallel tabs**: `browser_tabs open` takes `background: true`, and every page tool takes `tab: <id>`. Work in different tabs
+  runs at the same time, each with its own refs, console and network log.
+- `find` takes `nth`, for pages with several equal buttons, and prefers a whole-name match ("Save" over "Save as").
+
+### Changed
+
+- Switching tabs no longer detaches the one left behind, so its refs stay valid.
+- Clicks wait for two drawn frames instead of a fixed 50 ms.
+
+### Fixed
+
+- Clicking a disabled button reported "Clicked". Clicks, typing and selecting now wait up to 5 s for the element to become
+  usable, then fail saying it is disabled.
+- `find` steps in a batch or macro wait up to 5 s for their element instead of failing at once.
+- `find` steps look again when the page swaps the element while loading.
+- The first click or typing on a page that just opened waits for its scripts (at most 3 s). Clicked too early, Wikipedia's
+  "Search" is still a plain link and opened another page.
+- `browser_wait_for` goes on across a page change (a login, a search) until its own time limit.
+- Background tabs were slow, because Chrome draws them about once a second: a click could take 1 s, a drag 8 s, a screenshot
+  several seconds. Jolt now keeps such a tab drawing while it works there, and stops 5 s after.
+- A screenshot of a background tab no longer switches your browser to that tab.
+- Opening the popup while the setup page was open logged "Cannot read properties of undefined (reading 'state')".
+- Recording a macro keeps the browser's own Back and Forward, and an address you type or a bookmark you open.
+- `browser_go_back` and `browser_go_forward` right after a click wait for the page that click opens.
+- The popup could lose a "Your turn" or approval request that came in while it was looking for servers.
+- Recording a macro: two entries sent with Enter from the same field are both kept; text typed before picking a suggestion is
+  kept; buttons inside web components get their name, and a button without one is told apart by its place, where a replay could
+  click a different one and still say "finished"; a search field that changes its role once clicked is found again;
+  a click on a video player's bar is no longer saved as its running time; a count such as "(27)" is left out when the name is clear without it.
+- Recorded macros use the name Chrome gives a button ("Next", not "Next →"), so they find it again.
+
+## [1.3.0] - 2026-12-27
+
+### Added
+
+- **Setup page.** Installing the extension opens a page with a prompt to paste into your AI app, which then installs the
+  Jolt server, plus the manual steps. The page follows along: it asks for a tab once the server runs, and on the first
+  connection comes forward with how to use Jolt and prompts to try. The popup links to it.
+
+### Changed
+
+- The install instructions use the `jolt-server.mjs` download from the GitHub release instead of `npx jolt-mcp`, which is
+  not on npm.
 
 ## [1.2.0] - 2026-12-27
 

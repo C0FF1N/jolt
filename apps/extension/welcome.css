@@ -1,0 +1,116 @@
+/* Jolt setup and guide page. Same ink and volt palette as the popup; the wire at the top is the one
+ * loud element: it stays broken until the AI app and the tab are really linked. */
+:root {
+  --ink-0: #07080b;
+  --ink-2: #141720;
+  --ink-3: #1c202b;
+  --line: rgba(255, 255, 255, 0.12);
+  --text: #eceff6;
+  --muted: #a7b0c4;
+  --volt: #c6ff3d;
+  --volt-ink: #0b0d10;
+  --amber: #ffb020;
+  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { color-scheme: dark; }
+body {
+  margin: 0;
+  background: var(--ink-0);
+  color: var(--text);
+  font: 16px/1.55 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+}
+main { max-width: 860px; margin: 0 auto; padding: 32px 24px 64px; }
+h1, h2, h3, h4, p, ul, ol, pre { margin: 0; }
+h1 { font-size: clamp(32px, 6vw, 52px); line-height: 1.08; font-weight: 700; letter-spacing: -0.03em; text-wrap: balance; overflow-wrap: anywhere; }
+h2 { margin: 56px 0 8px; font-size: 26px; line-height: 1.2; font-weight: 650; letter-spacing: -0.02em; }
+h3 { font-size: 17px; font-weight: 650; }
+h4 { font-size: 16px; font-weight: 650; }
+p { max-width: 68ch; color: var(--muted); }
+a { color: var(--text); text-underline-offset: 3px; }
+code, pre { font-family: var(--font-mono); font-size: 13.5px; }
+code { color: var(--text); }
+:focus-visible { outline: 2px solid var(--volt); outline-offset: 3px; }
+
+.top { display: flex; align-items: center; gap: 10px; margin-bottom: 48px; font-size: 18px; }
+.logo { width: 32px; height: 32px; }
+.intro p { margin-top: 16px; font-size: 18px; overflow-wrap: anywhere; }
+
+/* The link: AI app, wire, tab */
+.link { display: grid; grid-template-columns: minmax(0, auto) minmax(90px, 1fr) minmax(0, auto); align-items: center; gap: 20px; margin-top: 40px; }
+.end { min-width: 0; max-width: 260px; }
+.end strong, .end span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.end strong { font-size: 17px; font-weight: 650; }
+.end span { color: var(--muted); font-size: 14px; }
+.wire { display: flex; align-items: center; }
+.wire i { flex: 1; height: 3px; background: var(--ink-3); transform-origin: left; }
+.wire i:last-child { transform-origin: right; }
+.wire svg { width: 52px; height: 52px; margin: 0 14px; fill: var(--ink-3); }
+[data-stage="ready"] .wire i:first-child { background: var(--amber); }
+[data-stage="connected"] .wire i { background: var(--volt); }
+[data-stage="connected"] .wire svg { fill: var(--volt); margin: 0 -14px; }
+[data-stage="connected"] .wire i { animation: join 0.45s cubic-bezier(0.16, 1, 0.3, 1); }
+@keyframes join { from { transform: scaleX(0.4); } }
+
+/* Which parts show */
+#guide, #toggle-setup { display: none; }
+[data-stage="ready"] #setup, [data-guide] #setup, [data-guide] #connect { display: none; }
+[data-guide] #guide, [data-setup] #setup { display: block; }
+[data-stage="ready"] #toggle-setup, [data-guide] #toggle-setup { display: inline-block; }
+.os-win { display: none; }
+[data-os="win"] .os-win { display: block; }
+[data-os="win"] .os-unix { display: none; }
+
+.copyable pre {
+  margin: 14px 0 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--ink-2);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.note { margin-top: 16px; }
+
+.btn {
+  min-height: 40px;
+  padding: 8px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn:hover { background: var(--ink-3); }
+.btn.primary { min-height: 48px; padding: 10px 24px; border-color: var(--volt); background: var(--volt); color: var(--volt-ink); font-size: 16px; }
+.btn.primary:hover { background: #d6ff6a; }
+
+.steps { padding: 0; list-style: none; counter-reset: step; }
+.steps > li { position: relative; padding: 20px 0 4px 44px; counter-increment: step; }
+.steps > li::before { content: counter(step); position: absolute; left: 0; top: 18px; width: 28px; height: 28px; border-radius: 50%; background: var(--ink-3); font-size: 14px; font-weight: 650; line-height: 28px; text-align: center; }
+.steps .copyable { margin-bottom: 20px; }
+
+.plain { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px 40px; margin-top: 20px; padding: 0; list-style: none; }
+
+.group { margin-top: 36px; font-size: 20px; }
+.cases { padding: 0; list-style: none; }
+.cases li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 32px; align-items: center; padding: 18px 0; border-bottom: 1px solid var(--line); }
+.cases h4, .cases p { grid-column: 1; }
+.cases .btn { grid-column: 2; grid-row: 1 / span 2; min-width: 124px; }
+
+footer { display: grid; gap: 20px; justify-items: start; margin-top: 64px; }
+footer p { font-size: 15px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@media (max-width: 600px) {
+  .link { gap: 12px; grid-template-columns: minmax(0, 1fr) 90px minmax(0, 1fr); }
+  .wire svg { width: 36px; height: 36px; margin: 0 6px; }
+  .cases li { grid-template-columns: minmax(0, 1fr); }
+  .cases .btn { grid-column: 1; grid-row: auto; justify-self: start; margin-top: 8px; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }

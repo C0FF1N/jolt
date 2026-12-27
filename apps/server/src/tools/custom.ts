@@ -91,16 +91,25 @@ export const getNetwork: Tool = {
   },
 };
 
-async function requireCapability(context: Context, cap: string, tool: string, what: string) {
+export async function requireCapability(context: Context, cap: string, tool: string, what: string) {
   if (!(await context.requireLink()).has(cap)) {
     throw new BrowserMcpError("UNSUPPORTED", `The connected extension does not support ${what}.`, tool, "Update the Jolt extension, then reconnect.");
   }
 }
 
-const ExtractArgs = z.object({
+export const ExtractArgs = z.object({
   kind: z.enum(["tables", "links", "jsonld", "text", "media"]).describe("media: src, type and size of every image, video and audio (a blob: src has no file address; find it with browser_get_network); tables: every <table> as headers+rows; links: text+href (use it to get a link's URL); jsonld: structured data (schema.org) blocks; text: the visible text of every element matching selector (up to 50, 2000 chars each)."),
   selector: z.string().max(200).optional().describe("CSS selector: limits tables/links/jsonld to one part of the page; for text, the elements to read (e.g. \".card .description\")."),
 });
+
+/** Shared by browser_extract and the extract step of a batch. */
+export async function readExtract(context: Context, params: unknown): Promise<unknown> {
+  const args = ExtractArgs.parse(params ?? {});
+  await requireCapability(context, "extract", "browser_extract", "extraction");
+  if (args.kind === "text") await requireCapability(context, "extractText", "browser_extract", "text extraction");
+  if (args.kind === "media") await requireCapability(context, "extractMedia", "browser_extract", "listing media");
+  return context.sendCustom("browser_extract", args);
+}
 
 /** Read-only: structured data straight from the DOM, far cheaper than reading a snapshot. */
 export const extract: Tool = {
@@ -109,14 +118,7 @@ export const extract: Tool = {
     description: "Pull structured data from the current page: tables (headers and rows), links, media files, visible text, or JSON-LD. Capped at 200 rows; cell text is trimmed.",
     inputSchema: zodToJsonSchema(ExtractArgs),
   },
-  handle: async (context, params) => {
-    const args = ExtractArgs.parse(params ?? {});
-    await requireCapability(context, "extract", "browser_extract", "extraction");
-    if (args.kind === "text") await requireCapability(context, "extractText", "browser_extract", "text extraction");
-    if (args.kind === "media") await requireCapability(context, "extractMedia", "browser_extract", "listing media");
-    const data = await context.sendCustom("browser_extract", args);
-    return { content: [{ type: "text", text: JSON.stringify(data) }] };
-  },
+  handle: async (context, params) => ({ content: [{ type: "text", text: JSON.stringify(await readExtract(context, params)) }] }),
 };
 
 /** Folder PDFs are written to. The model never chooses it, only a file name inside it. */
@@ -178,6 +180,7 @@ const TabsArgs = z.object({
   op: z.enum(["list", "open", "switch", "close"]),
   tabId: z.number().int().optional().describe("switch/close: a tab id from list."),
   url: z.string().max(2000).optional().describe("open: an http(s) URL."),
+  background: z.boolean().optional().describe("open: leave the current tab as it is, and work in the new one by passing its id as `tab` to other tools."),
 });
 
 type TabRow = { id: number; title: string; url: string; current: boolean };
@@ -204,11 +207,12 @@ export const tabs: Tool = {
       enforcePolicy(tabsPolicy, `tabs_${a.op}`);
     }
     await requireCapability(context, "tabs", "browser_tabs", "tab control");
+    if (a.background) await requireCapability(context, "parallelTabs", "browser_tabs", "background tabs");
     const out = (await context.sendCustom("browser_tabs", a, { timeoutMs: 30_000 })) as TabRow[] | TabRow | { closed: number };
-    if (a.op !== "list") context.lastSnapshot = {}; // a diff against another tab would mislead
+    if (a.op !== "list" && !a.background) context.lastSnapshot = {}; // a diff against another tab would mislead
     context.record?.(`tabs ${a.op}${a.tabId !== undefined ? ` ${a.tabId}` : ""}`);
     const fmt = (r: TabRow) => `${r.current ? "*" : " "} ${r.id}  ${r.title || "(untitled)"}  ${r.url}`;
-    const text = Array.isArray(out) ? (out.length ? out.map(fmt).join("\n") : "No tabs.") : "closed" in out ? `Closed tab ${out.closed}.` : `Active tab:\n${fmt(out)}`;
+    const text = Array.isArray(out) ? (out.length ? out.map(fmt).join("\n") : "No tabs.") : "closed" in out ? `Closed tab ${out.closed}.` : `${a.background ? "Opened in the background" : "Active tab"}:\n${fmt(out)}`;
     return { content: [{ type: "text", text }] };
   },
 };

@@ -6,7 +6,7 @@ security review and a code review were run on the code; their findings and what 
 ## Model
 
 ```
-MCP client ─stdio─> server ─ws://127.0.0.1:<port>─> extension ─chrome.debugger─> ONE user-chosen tab
+MCP client ─stdio─> server ─ws://127.0.0.1:<port>─> extension ─chrome.debugger─> ONE user-chosen tab + tabs opened from it
                     └──── http://127.0.0.1:<port>/info (discovery, ports 9470-9480) ────┘
 ```
 
@@ -25,13 +25,15 @@ interface and there is no remote-debugging port. The only plain-HTTP endpoint is
 | Server answers from `/info` and `welcome` are untrusted: every field type-checked and clamped, reported port must equal the port probed, redirects refused, start time clamped | `probe.ts parseServerInfo` | `parse.test.ts` |
 | Automatic reconnects never take over a server another browser is using; only an explicit Connect does | `background.ts findServer` | `real-ux.mjs` |
 | An armed tab waits at most 15 minutes for its server (counted from arming or the last drop), then is released | `background.ts retryNow`, `policy.ts ARMED_MAX_MS` | reviewed; not unit-testable without a Chrome API fake |
-| The debugger is attached only while linked: it is released as soon as the server goes away (no stuck banner), and on any failed attach | `background.ts releaseTab` | `real-ux.mjs` |
+| The debugger is attached only while linked: it is released as soon as the server goes away (no stuck banner), and on any failed attach | `background.ts releaseTabs` | `real-ux.mjs` |
 | The AI cursor is injected as a fixed script with only numeric/enum arguments, built from CSSOM + Web Animations (no `innerHTML`/`<style>`), and the popup shows a local monogram instead of loading the page's favicon | `cursor.ts`, `popup.ts` | `cursor.test.ts` |
 | Inbound frames schema-validated, oversized frames dropped, `maxPayload` set | `transport/link.ts`, `ws.ts` | link tests |
 | Pending requests bounded (64) with per-request timeouts; all rejected on close/replace | `transport/link.ts` | link tests |
 | A replaced/closed socket is terminated and cannot crash the server with a late `error` | `transport/link.ts`, `server.ts` | e2e `survives a replaced socket sending garbage`, `closes the replaced socket` |
 | No arbitrary-JavaScript tool or batch action; in-page functions are fixed bodies, user values are passed as arguments or JSON-escaped literals | `actions.ts`, `handlers.ts` | batch tests |
-| `browser_batch` runs the same `perform()` primitive as the standalone tools; all actions validated before any runs; ≤ 20 actions; time budget | `tools/batch.ts` | batch tests |
+| `browser_batch` runs the same `perform()` primitive as the standalone tools; all actions validated before any runs, nested ones included; ≤ 20 top-level actions, ≤ 500 run in all, loops ≤ 100 rounds and 3 deep; time budget | `tools/batch.ts` | batch tests |
+| The "your turn" card and the recorder run in an isolated world: page scripts cannot call their binding or read what they hold, and only trusted (real) input counts. The AI cannot act in that tab meanwhile. Password, card and one-time-code values are replaced by placeholders inside the page | `handoff.ts`, `background.ts onFrame` | `handoff.test.ts`, `real-flow.mjs` |
+| A request may name a tab only if the user connected it or Jolt opened/adopted it | `background.ts onFrame` | `real-flow.mjs` |
 | Navigation only to `http(s)://` and `about:blank` (blocks `javascript:`, `data:`, `file:`, `chrome:`) | `handlers.ts` | handler tests |
 | Password input values are never emitted in snapshots (checked against the DOM `type`; fails closed if it cannot be determined; at most 50 checks per snapshot, the rest are dropped) | `handlers.ts redactPasswordValues` | handler tests |
 | Console buffer cleared on every connect/disconnect (no cross-tab/session leakage) | `background.ts` | reviewed; not unit-testable without a Chrome API fake |

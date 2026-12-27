@@ -11,7 +11,13 @@ const PAGE_READ_MS = 3_000;
 export const PROFILE_ARG = {
   type: "string",
   description:
-    'Which linked Chrome profile to act in: its name or id from browser_profiles. Needed only when several profiles are connected. Calls to different profiles run in parallel.',
+    "Chrome profile to act in (name or id from browser_profiles); needed only when several are connected.",
+} as const;
+
+/** `tab` argument, added the same way to every tool that works on a page. */
+export const TAB_ARG = {
+  type: "integer",
+  description: "Act in this tab (id from browser_tabs) without switching to it. Calls in different tabs run in parallel.",
 } as const;
 
 export const profiles: Tool = {

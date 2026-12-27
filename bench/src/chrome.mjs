@@ -57,7 +57,7 @@ class CdpClient {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The port differs per process, so several suites can run at once without driving each other's browser.
-export async function launchChrome({ extensionDir, debugPort = 20_000 + (process.pid % 20_000), headless = true }) {
+export async function launchChrome({ extensionDir, debugPort = 20_000 + (process.pid % 20_000), headless = true, welcome = false }) {
   const exe = findChromium();
   if (!exe) throw new Error("No Playwright Chromium found (set JOLT_BENCH_CHROME).");
   const profile = mkdtempSync(path.join(os.tmpdir(), "bmcp-bench-"));
@@ -124,6 +124,21 @@ export async function launchChrome({ extensionDir, debugPort = 20_000 + (process
     if (!extensionId) await sleep(150);
   }
   if (!extensionId) throw new Error("Extension service worker did not start (extension failed to load?)");
+
+  // The setup page opens on install and again on the first connection; suites that don't test it must not see it.
+  if (!welcome) {
+    await evalIn(
+      sw,
+      `(async () => {
+        await chrome.storage.local.set({ guideShown: true });
+        for (let i = 0; i < 30; i++) {
+          const open = await chrome.tabs.query({ url: chrome.runtime.getURL("welcome.html") });
+          if (open.length) return chrome.tabs.remove(open.map((t) => t.id));
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      })()`,
+    );
+  }
 
   await evalIn(sw, "chrome.tabs.create({ url: chrome.runtime.getURL('popup.html'), active: false }).then(t => t.id)");
   let popup;

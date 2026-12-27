@@ -7,6 +7,7 @@ import { appConfig } from "@repo/config/app.config";
 
 import type { Resource } from "@/resources/resource";
 import { createServerWithTools } from "@/server";
+import * as ask from "@/tools/ask-user";
 import * as batch from "@/tools/batch";
 import * as common from "@/tools/common";
 import * as custom from "@/tools/custom";
@@ -59,6 +60,7 @@ const snapshotTools: Tool[] = [
   ...customTools,
   batch.batch,
   macro.macro,
+  ask.askUserTool,
   profiles.profiles,
   guide.guide,
 ];
@@ -68,7 +70,7 @@ const snapshotTools: Tool[] = [
  * schema into context (Cline, Roo) spend less. Unset = everything. Unknown names are ignored.
  */
 const PROFILES: Record<string, string[]> = {
-  core: ["browser_navigate", "browser_go_back", "browser_go_forward", "browser_snapshot", "browser_find", "browser_click", "browser_click_text", "browser_type", "browser_press_key", "browser_scroll", "browser_wait_for", "browser_dialog", "browser_batch", "browser_profiles", "browser_guide"],
+  core: ["browser_navigate", "browser_go_back", "browser_go_forward", "browser_snapshot", "browser_find", "browser_click", "browser_click_text", "browser_type", "browser_press_key", "browser_scroll", "browser_wait_for", "browser_dialog", "browser_batch", "browser_ask_user", "browser_profiles", "browser_guide"],
   forms: ["browser_tabs", "browser_macro", "browser_select_option", "browser_upload_file", "browser_hover", "browser_drag", "browser_click_at"],
   diagnostics: ["browser_screenshot", "browser_viewport", "browser_extract", "browser_save_pdf", "browser_get_console_logs", "browser_get_network", "browser_wait"],
 };

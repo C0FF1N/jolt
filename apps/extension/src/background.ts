@@ -1,8 +1,9 @@
 import { cursorExpression } from "./cursor";
 import {
   CAPABILITIES, type Cdp, type ConsoleEntry, type DialogInfo, type FrameSession, type NetEntry, type TabRow, type TabsApi,
-  MAX_FULL_URL, createHandlers, pickHeaders, sanitizeUrl,
+  MAX_FULL_URL, PAGE_CHANGING, createHandlers, pickHeaders, sanitizeUrl, scriptsLoading,
 } from "./handlers";
+import { type Handoff, HANDOFF_BINDING, createHandoff } from "./handoff";
 import {
   ARMED_MAX_MS,
   DEFAULT_PORT,
@@ -24,7 +25,8 @@ import { isListening, parseServerInfo, probePort, scanPorts } from "./probe";
 import type { ConnState, Push, Request, ServerInfo, Status } from "./types";
 
 /**
- * MV3 service worker. Links ONE user-chosen tab to a local MCP server over ws://127.0.0.1:<port>.
+ * MV3 service worker. Links ONE user-chosen tab (plus the tabs the AI opens from it) to a local MCP
+ * server over ws://127.0.0.1:<port>. Every tab has its own Driver, so several can be worked at once.
  *
  * Connection model
  *  - Discovery: unless the user pinned a port, scan the server port range (GET /info) and pick a
@@ -45,7 +47,7 @@ const SLOW_AFTER_MS = 60_000; // armed with no server ever found: stop scanning 
 const SLOW_RETRY_MS = 30_000;
 
 /** Persisted so a restarted worker resumes: `since` = when the tab was armed or the link last dropped. */
-type Session = { tabId: number; port?: number; linked: boolean; since: number; client: string | null };
+type Session = { tabId: number; port?: number; linked: boolean; since: number; client: string | null; home?: number; owned?: number[] };
 
 class NoServerError extends Error {
   constructor(port?: number) {
@@ -68,7 +70,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> 
 
 let state: ConnState = "idle";
 let lastError: string | undefined;
-let tabId: number | undefined;
+let tabId: number | undefined; // the current tab: used by requests that do not name one
 let targetPort: number | undefined; // port to (re)connect to; undefined = scan for one
 let userPinned = false;
 let preferPort: number | undefined; // popup's pick: tried first among discovered servers, not pinned
@@ -81,7 +83,6 @@ let attempting = false;
 let attempt = 0;
 let since = 0; // epoch ms: armed, or link last dropped; bounds the wait (ARMED_MAX_MS)
 let everLinked = false;
-let attachedByUs = false;
 let nextRetryAt: number | undefined;
 let serverInfo: ServerInfo | undefined;
 let rttMs: number | undefined;
@@ -90,7 +91,6 @@ let autoSites: string[] = []; // hosts the user chose to auto-connect (opt-in pe
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
 let pongTimer: ReturnType<typeof setTimeout> | undefined;
-const consoleBuf: ConsoleEntry[] = [];
 const APPROVAL_TIMEOUT_MS = 60_000;
 /** One approval at a time (the server serialises state-changing actions); anything else is denied. */
 let pendingApproval: { id: string; summary: string; settle: (ok: boolean) => void } | undefined;
@@ -117,8 +117,48 @@ function askUser(summary: string): Promise<boolean> {
   });
 }
 
-/** Out-of-process (cross-origin) iframes of the driven tab, each in its own flat debugger session. */
-const frameSessions = new Map<string, FrameSession>();
+type NetRow = NetEntry & { id: string; t0: number };
+
+/** Everything Jolt keeps about one tab it drives. */
+type Driver = {
+  id: number;
+  /** We hold the debugger on it. */
+  attached: boolean;
+  opening?: Promise<void>;
+  cdp: Cdp;
+  handlers: ReturnType<typeof createHandlers>;
+  handoff: Handoff;
+  consoleBuf: ConsoleEntry[];
+  netBuf: NetRow[];
+  netById: Map<string, NetRow>;
+  /** Out-of-process (cross-origin) iframes, each in its own flat debugger session. */
+  frames: Map<string, FrameSession>;
+  /** The JavaScript dialog blocking the tab, if any (alert, confirm, prompt, beforeunload). */
+  dialog?: DialogInfo;
+  dialogSubs: Set<(d: DialogInfo) => void>;
+  waiters: Map<string, Set<(params: unknown) => void>>;
+  /** When the page opened, until its scripts are in (see pageReady). */
+  pageAt?: number;
+  /** Main-frame URL, stamped on console entries. */
+  pageUrl?: string;
+  /** Requests running in this tab, and whether Chrome is kept drawing it meanwhile (see keepDrawing). */
+  busy: number;
+  drawing: boolean;
+  restTimer?: ReturnType<typeof setTimeout>;
+  /** When the AI last clicked or pressed a key: a tab with no opener created right after is its doing. */
+  lastActionAt: number;
+};
+const drivers = new Map<number, Driver>();
+
+function driverOf(id: number): Driver {
+  let d = drivers.get(id);
+  if (!d) {
+    d = newDriver(id);
+    drivers.set(id, d);
+  }
+  return d;
+}
+
 const MAX_FRAME_SESSIONS = 30;
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "iframe", exclude: false }] };
 const FRAME_DOMAINS = ["Page", "Runtime", "DOM", "Accessibility"];
@@ -126,27 +166,21 @@ const FRAME_DOMAINS = ["Page", "Runtime", "DOM", "Accessibility"];
 /** chrome.debugger takes a sessionId for child sessions (Chrome 125+); @types/chrome does not know it yet. */
 const debuggee = (tab: number, sessionId?: string) => (sessionId ? { tabId: tab, sessionId } : { tabId: tab }) as chrome.debugger.Debuggee;
 
-function onFrameAttached(parent: string | undefined, p: any) {
+function onFrameAttached(d: Driver, parent: string | undefined, p: any) {
   const child = String(p?.sessionId ?? "");
-  const tab = tabId;
-  if (!child || tab === undefined || p?.targetInfo?.type !== "iframe" || frameSessions.size >= MAX_FRAME_SESSIONS) return;
-  frameSessions.set(child, { sessionId: child, frameId: String(p.targetInfo.targetId), parentSessionId: parent });
-  const send = (m: string, params?: object) => chrome.debugger.sendCommand(debuggee(tab, child), m, params).catch(() => undefined);
+  if (!child || p?.targetInfo?.type !== "iframe" || d.frames.size >= MAX_FRAME_SESSIONS) return;
+  d.frames.set(child, { sessionId: child, frameId: String(p.targetInfo.targetId), parentSessionId: parent });
+  const send = (m: string, params?: object) => chrome.debugger.sendCommand(debuggee(d.id, child), m, params).catch(() => undefined);
   // Nested cross-origin frames attach through their parent frame's session.
   void Promise.all(FRAME_DOMAINS.map((d) => send(`${d}.enable`))).then(() => send("Target.setAutoAttach", AUTO_ATTACH));
+  d.handoff.onFrame(child);
 }
 
-function onFrameDetached(sessionId: string) {
-  frameSessions.delete(sessionId);
-  for (const f of [...frameSessions.values()]) if (f.parentSessionId === sessionId) onFrameDetached(f.sessionId);
+function onFrameDetached(d: Driver, sessionId: string) {
+  d.frames.delete(sessionId);
+  for (const f of [...d.frames.values()]) if (f.parentSessionId === sessionId) onFrameDetached(d, f.sessionId);
 }
 
-/** The JavaScript dialog blocking the driven tab, if any (alert, confirm, prompt, beforeunload). */
-let openDialog: DialogInfo | undefined;
-const dialogSubs = new Set<(d: DialogInfo) => void>();
-
-/** When the AI last clicked or pressed a key: a tab with no opener created right after is its doing. */
-let lastActionAt = 0;
 const ADOPT_WINDOW_MS = 3_000;
 
 /** Tabs the AI may see and use: the connected tab ("home") and tabs it opened itself. */
@@ -168,9 +202,8 @@ let recovering: Promise<void> = Promise.resolve();
 let notice: string | undefined;
 
 /** Chrome stops painting, and holds back input for, a window that is minimised or fully covered. */
-async function bringToFront(): Promise<void> {
-  if (tabId === undefined) return;
-  const t = await chrome.tabs.update(tabId, { active: true });
+async function bringToFront(id: number): Promise<void> {
+  const t = await chrome.tabs.update(id, { active: true });
   if (!t) return;
   const w = await chrome.windows.get(t.windowId);
   await chrome.windows.update(t.windowId, { focused: true, ...(w.state === "minimized" ? { state: "normal" as const } : {}) });
@@ -192,25 +225,15 @@ async function resizePng(data: string, width: number): Promise<string> {
   return btoa(bin);
 }
 
-/** Move the debugger and the AI's attention to another owned tab (refs and logs do not carry over). */
+/** Make another owned tab the current one. The tab left behind stays attached: other work may be using it. */
 async function retarget(newId: number): Promise<void> {
   const old = tabId;
-  await releaseTab();
   tabId = newId;
   if (old !== undefined && old !== newId) cameFrom.set(newId, old);
-  openDialog = undefined;
-  consoleBuf.length = 0;
-  pageUrl = undefined;
-  clearNetwork();
-  handlers = newHandlers();
   try {
-    await withTimeout(prepareTab(newId), ATTACH_TIMEOUT_MS, "The tab did not respond to the debugger.");
+    await ensure(driverOf(newId));
   } catch (e) {
-    if (old !== undefined) {
-      tabId = old; // put the AI back where it was rather than leave it attached to nothing
-      handlers = newHandlers();
-      await prepareTab(old).catch(() => undefined);
-    }
+    tabId = old; // put the AI back where it was rather than leave it attached to nothing
     throw e;
   }
   // Show the tab: Chrome stops painting background tabs, so screenshots came back blank and
@@ -232,16 +255,18 @@ const tabsApi: TabsApi = {
     }
     return rows;
   },
-  async open(url) {
+  async open(url, background) {
     if (ownedTabs.size >= MAX_OWNED_TABS) throw new Error(`At most ${MAX_OWNED_TABS} tabs at once; close one first.`);
     const t = await chrome.tabs.create({ url, active: false });
     if (t.id === undefined) throw new Error("Chrome did not open the tab.");
     ownedTabs.add(t.id);
-    await retarget(t.id);
+    if (background) await ensure(driverOf(t.id));
+    else await retarget(t.id);
     const until = Date.now() + LOAD_WAIT_MS;
     while (Date.now() < until && (await chrome.tabs.get(t.id)).status !== "complete") {
       await new Promise((r) => setTimeout(r, 150));
     }
+    await saveSession();
     return tabRow(t.id);
   },
   async switchTo(id) {
@@ -254,14 +279,12 @@ const tabsApi: TabsApi = {
     if (id === homeTab) throw new Error("This is the tab you connected; only you can close it.");
     if (id === tabId && homeTab !== undefined) await retarget(homeTab);
     ownedTabs.delete(id);
+    drivers.delete(id);
     await chrome.tabs.remove(id).catch(() => undefined);
   },
 };
 
 const MAX_NETWORK = 300;
-const netBuf: (NetEntry & { id: string; t0: number })[] = [];
-const netById = new Map<string, (typeof netBuf)[number]>();
-const waiters = new Map<string, Set<(params: unknown) => void>>();
 
 /** connect / disconnect / resume / retry must never interleave. */
 let opChain: Promise<unknown> = Promise.resolve();
@@ -287,6 +310,7 @@ function status(): Status {
     rttMs,
     attempt: waiting ? attempt : undefined,
     nextRetryAt: waiting ? nextRetryAt : undefined,
+    handoff: handoffNow()?.handoff.message(),
     approval: pendingApproval ? { id: pendingApproval.id, summary: pendingApproval.summary } : undefined,
   };
 }
@@ -299,10 +323,14 @@ const BADGE: Record<ConnState, { text: string; bg: string; title: string }> = {
   error: { text: "!", bg: "#FF5C5C", title: "Connection problem" },
 };
 
+/** The tab whose step the user is asked to do (the current tab first). */
+const handoffNow = () => [...drivers.values()].sort((a, b) => Number(b.id === tabId) - Number(a.id === tabId)).find((d) => d.handoff.message() !== undefined);
+
 function publish() {
   const b = BADGE[state];
-  void chrome.action.setBadgeText({ text: pendingApproval ? "?" : b.text });
-  void chrome.action.setBadgeBackgroundColor({ color: pendingApproval ? "#FFB020" : b.bg });
+  const asking = pendingApproval !== undefined || handoffNow() !== undefined;
+  void chrome.action.setBadgeText({ text: asking ? "?" : b.text });
+  void chrome.action.setBadgeBackgroundColor({ color: asking ? "#FFB020" : b.bg });
   void chrome.action.setBadgeTextColor({ color: "#0B0D10" });
   void chrome.action.setTitle({ title: `Jolt: ${b.title}` });
   const push: Push = { type: "status", status: status() };
@@ -313,23 +341,39 @@ function setState(next: ConnState, error?: string) {
   state = next;
   lastError = error;
   publish();
+  if (next === "connected") void showGuideOnce().catch(() => undefined);
 }
+
+// ── setup and guide page ────────────────────────────────────────────────────────────────────────
+
+const WELCOME = chrome.runtime.getURL("welcome.html");
+
+/** The first time a tab ever connects, bring up the page that explains what to do next. */
+async function showGuideOnce() {
+  const { guideShown } = await chrome.storage.local.get("guideShown");
+  if (guideShown) return;
+  await chrome.storage.local.set({ guideShown: true });
+  const [open] = await chrome.tabs.query({ url: WELCOME });
+  if (open?.id !== undefined) await chrome.tabs.update(open.id, { active: true });
+  else await chrome.tabs.create({ url: WELCOME });
+}
+
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === "install") void chrome.tabs.create({ url: WELCOME });
+  // People who already use Jolt don't need the introduction after an update.
+  else if (reason === "update") void chrome.storage.local.set({ guideShown: true });
+});
 
 // ── CDP plumbing ────────────────────────────────────────────────────────────────────────────────
 
-let pageUrl: string | undefined; // main-frame URL of the driven tab, stamped on console entries
-
-function pushConsole(entry: ConsoleEntry) {
-  consoleBuf.push(pageUrl ? { ...entry, url: pageUrl } : entry);
-  if (consoleBuf.length > MAX_CONSOLE) consoleBuf.shift();
+function pushConsole(d: Driver, entry: ConsoleEntry) {
+  d.consoleBuf.push(d.pageUrl ? { ...entry, url: d.pageUrl } : entry);
+  if (d.consoleBuf.length > MAX_CONSOLE) d.consoleBuf.shift();
 }
 
-const cdp: Cdp = {
-  send: (method, params, sessionId) => {
-    if (tabId === undefined) return Promise.reject(new Error("No tab is connected"));
-    return chrome.debugger.sendCommand(debuggee(tabId, sessionId), method, params) as Promise<any>;
-  },
-  frames: () => [...frameSessions.values()],
+const newCdp = (id: number, frames: Driver["frames"], waiters: Driver["waiters"]): Cdp => ({
+  send: (method, params, sessionId) => chrome.debugger.sendCommand(debuggee(id, sessionId), method, params) as Promise<any>,
+  frames: () => [...frames.values()],
   once: (methods, timeoutMs, match, sessionId) =>
     new Promise((resolve, reject) => {
       // Events of a child session are keyed "<session>|<method>".
@@ -354,19 +398,18 @@ const cdp: Cdp = {
       }
     }),
   tab: async () => {
-    if (tabId === undefined) throw new Error("No tab is connected");
-    const t = await chrome.tabs.get(tabId);
-    return { url: t.url ?? "", title: t.title ?? "" };
+    const t = await chrome.tabs.get(id);
+    return { url: t.url ?? "", title: t.title ?? "", active: t.active, loading: t.status === "loading" };
   },
-};
+});
 
-function clearNetwork() {
-  netBuf.length = 0;
-  netById.clear();
+function clearNetwork(d: Driver) {
+  d.netBuf.length = 0;
+  d.netById.clear();
 }
 
 /** Track requests from Network.* events; only the fields a debugging agent needs, URLs sanitised. */
-function onNetworkEvent(method: string, p: any) {
+function onNetworkEvent({ netBuf, netById }: Driver, method: string, p: any) {
   if (method === "Network.requestWillBeSent") {
     const raw = String(p.request?.url ?? "");
     const entry = {
@@ -393,58 +436,75 @@ function onNetworkEvent(method: string, p: any) {
   else if (method === "Network.loadingFailed") e.failed = String(p.errorText ?? "failed").slice(0, 100);
 }
 
-const newHandlers = () =>
-  createHandlers({
-    cdp,
-    consoleLog: () => [...consoleBuf],
-    networkLog: () => netBuf.map(({ t0: _t0, ...rest }) => rest),
-    approve: askUser,
-    tabs: tabsApi,
-    showCursor: () => cursorOn,
-    dialog: () => openDialog,
-    onDialog: (cb) => {
-      dialogSubs.add(cb);
-      return () => dialogSubs.delete(cb);
-    },
-    nextRef: () => ++refSeq,
-    bringToFront,
-    resizePng,
-  });
 /** Shared by every tab's handlers: a ref number is never reused within this worker's life. */
 let refSeq = 0;
-// Recreated on every connect so element refs never carry over between tabs/sessions.
-let handlers = newHandlers();
+
+function newDriver(id: number): Driver {
+  const frames: Driver["frames"] = new Map();
+  const waiters: Driver["waiters"] = new Map();
+  const cdp = newCdp(id, frames, waiters);
+  const handoff = createHandoff(cdp, () => bringToFront(id), publish);
+  const d: Driver = {
+    id, cdp, handoff, frames, waiters, attached: false, busy: 0, drawing: false, lastActionAt: 0,
+    consoleBuf: [], netBuf: [], netById: new Map(), dialogSubs: new Set(),
+    handlers: createHandlers({
+      cdp,
+      consoleLog: () => [...d.consoleBuf],
+      networkLog: () => d.netBuf.map(({ t0: _t0, ...rest }) => rest),
+      approve: askUser,
+      tabs: tabsApi,
+      handoff: handoff.run,
+      showCursor: () => cursorOn,
+      dialog: () => d.dialog,
+      onDialog: (cb) => {
+        d.dialogSubs.add(cb);
+        return () => d.dialogSubs.delete(cb);
+      },
+      nextRef: () => ++refSeq,
+      bringToFront: () => bringToFront(id),
+      resizePng,
+    }),
+  };
+  return d;
+}
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId !== tabId) return;
+  const d = drivers.get(source.tabId ?? -1);
+  if (!d) return;
   const sid = (source as { sessionId?: string }).sessionId;
   const p = params as any;
-  if (method === "Target.attachedToTarget") return onFrameAttached(sid, p);
-  if (method === "Target.detachedFromTarget") return onFrameDetached(String(p?.sessionId));
+  if (method === "Target.attachedToTarget") return onFrameAttached(d, sid, p);
+  if (method === "Target.detachedFromTarget") return onFrameDetached(d, String(p?.sessionId));
+  if (method === "Runtime.bindingCalled" && p?.name === HANDOFF_BINDING) return d.handoff.onBinding(p.payload);
   if (method === "Page.javascriptDialogOpening") {
-    openDialog = { type: String(p?.type ?? "alert"), message: String(p?.message ?? ""), sessionId: sid };
-    for (const fn of [...dialogSubs]) fn(openDialog);
+    const opened = { type: String(p?.type ?? "alert"), message: String(p?.message ?? ""), sessionId: sid };
+    d.dialog = opened;
+    for (const fn of [...d.dialogSubs]) fn(opened);
   } else if (method === "Page.javascriptDialogClosed") {
-    openDialog = undefined;
+    d.dialog = undefined;
   }
-  for (const fn of [...(waiters.get(sid ? `${sid}|${method}` : method) ?? [])]) fn(params);
+  for (const fn of [...(d.waiters.get(sid ? `${sid}|${method}` : method) ?? [])]) fn(params);
   if (sid) return; // console, network and navigation are tracked for the page itself only
-  if (method.startsWith("Network.")) onNetworkEvent(method, p);
+  if (method.startsWith("Network.")) onNetworkEvent(d, method, p);
   else if (method === "Page.frameNavigated" && p.frame && !p.frame.parentId) {
     // New document in the driven tab: drop the old page's console output.
-    pageUrl = String(p.frame.url ?? "");
-    consoleBuf.length = 0;
+    d.pageAt = Date.now();
+    d.pageUrl = String(p.frame.url ?? "");
+    d.handoff.onNavigated();
+    d.consoleBuf.length = 0;
+  } else if (method === "Page.navigatedWithinDocument") {
+    d.handoff.onNavigated(); // a frame's own change leaves the tab's address, and finds nothing new
   } else if (method === "Runtime.consoleAPICalled") {
     const text = (p.args ?? []).map((a: any) => a.value ?? a.description ?? "").join(" ");
-    pushConsole({ type: p.type, text: String(text).slice(0, 2000), timestamp: Date.now() });
+    pushConsole(d, { type: p.type, text: String(text).slice(0, 2000), timestamp: Date.now() });
   } else if (method === "Runtime.exceptionThrown") {
-    pushConsole({
+    pushConsole(d, {
       type: "error",
       text: String(p.exceptionDetails?.exception?.description ?? p.exceptionDetails?.text ?? "").slice(0, 2000),
       timestamp: Date.now(),
     });
   } else if (method === "Log.entryAdded") {
-    pushConsole({ type: p.entry.level, text: String(p.entry.text).slice(0, 2000), timestamp: Date.now() });
+    pushConsole(d, { type: p.entry.level, text: String(p.entry.text).slice(0, 2000), timestamp: Date.now() });
   }
 });
 
@@ -461,7 +521,7 @@ async function recoverTab(id: number): Promise<void> {
       const open = await chrome.tabs.get(id).catch(() => undefined);
       if (!open) break;
       try {
-        await withTimeout(prepareTab(id), ATTACH_TIMEOUT_MS, "The tab did not respond to the debugger.");
+        await ensure(driverOf(id));
         notice = `Chrome detached from the tab for a moment; Jolt reconnected to it (${hostOf(open.url) ?? "page"}).`;
         return;
       } catch (e) {
@@ -471,6 +531,7 @@ async function recoverTab(id: number): Promise<void> {
     }
     if (id === homeTab) throw new Error("the connected tab was closed"); // closing it is how a user stops
     ownedTabs.delete(id);
+    drivers.delete(id);
     const back = [cameFrom.get(id), homeTab].find((t) => t !== undefined && ownedTabs.has(t));
     if (back === undefined) throw new Error("no tab to go back to");
     tabId = undefined; // nothing left to detach from
@@ -487,13 +548,19 @@ function startRecovery(id: number) {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   const id = source.tabId;
-  if (id === undefined || id !== tabId || !attachedByUs) return;
-  attachedByUs = false;
-  if (reason !== "canceled_by_user") return startRecovery(id);
+  const d = drivers.get(id ?? -1);
+  if (id === undefined || !d?.attached) return;
+  d.attached = false;
+  d.frames.clear();
+  d.dialog = undefined;
+  if (reason !== "canceled_by_user") {
+    if (id === tabId) startRecovery(id);
+    return; // another tab is attached again when it is next used
+  }
   // The user dismissed Chrome's debugging banner: a deliberate stop.
   // Re-check inside the queue: by the time it runs the user may have moved on to another tab.
   void serial(async () => {
-    if (tabId === id) await disconnectNow();
+    if (drivers.has(id)) await disconnectNow();
   });
 });
 // A popup or tab opened BY a tab Jolt may use (window.open, OAuth sign-in windows) is adopted, so the
@@ -507,24 +574,29 @@ chrome.tabs.onCreated.addListener((tab) => {
     if (ownedTabs.has(tab.openerTabId)) ownedTabs.add(id);
     return;
   }
-  const driven = tabId;
-  if (driven === undefined || Date.now() - lastActionAt > ADOPT_WINDOW_MS) return;
-  chrome.tabs
-    .get(driven)
-    .then((t) => {
-      if (t.windowId === tab.windowId && ownedTabs.size < MAX_OWNED_TABS) ownedTabs.add(id);
-    })
-    .catch(() => undefined);
+  for (const d of drivers.values()) {
+    if (Date.now() - d.lastActionAt > ADOPT_WINDOW_MS) continue;
+    chrome.tabs
+      .get(d.id)
+      .then((t) => {
+        if (t.windowId === tab.windowId && ownedTabs.size < MAX_OWNED_TABS) ownedTabs.add(id);
+      })
+      .catch(() => undefined);
+  }
 });
 chrome.tabs.onRemoved.addListener((id) => {
+  drivers.get(id)?.handoff.finish(false);
   ownedTabs.delete(id);
   if (id === tabId) startRecovery(id);
-  else cameFrom.delete(id);
+  else {
+    cameFrom.delete(id);
+    drivers.delete(id);
+  }
 });
 
 function saveSession(): Promise<void> {
   if (tabId === undefined) return Promise.resolve();
-  const session: Session = { tabId, port: targetPort, linked: everLinked, since, client: linkedClient };
+  const session: Session = { tabId, port: targetPort, linked: everLinked, since, client: linkedClient, home: homeTab, owned: [...ownedTabs] };
   return chrome.storage.session.set({ session }).catch(() => undefined);
 }
 
@@ -542,16 +614,19 @@ async function weHold(target: number): Promise<boolean> {
 }
 
 /** Attach (unless a restarted worker already holds the tab) and enable the CDP domains we use. */
-async function prepareTab(target: number): Promise<void> {
+async function prepareTab(d: Driver): Promise<void> {
+  const target = d.id;
   try {
     if (!(await weHold(target))) {
       await chrome.debugger.attach({ tabId: target }, "1.3");
-      consoleBuf.length = 0; // enabling domains replays old console output
-      clearNetwork();
+      d.consoleBuf.length = 0; // enabling domains replays old console output
+      clearNetwork(d);
     }
-    attachedByUs = true;
-    frameSessions.clear();
-    openDialog = undefined;
+    d.attached = true;
+    d.drawing = false;
+    d.pageAt = Date.now();
+    d.frames.clear();
+    d.dialog = undefined;
     await Promise.all(
       ["Page", "Runtime", "DOM", "Accessibility", "Log", "Network"].map((d) =>
         chrome.debugger.sendCommand({ tabId: target }, `${d}.enable`),
@@ -566,21 +641,68 @@ async function prepareTab(target: number): Promise<void> {
   }
 }
 
-/** Remove the cursor and let go of the tab (hides Chrome's debugging banner). */
-async function releaseTab() {
-  const id = tabId;
-  if (id === undefined) return;
-  if (attachedByUs) {
-    // Not awaited: a hung page (open alert()) must never block the detach below.
-    chrome.debugger
-      .sendCommand({ tabId: id }, "Runtime.evaluate", { expression: cursorExpression("remove", 0, 0), silent: true })
-      .catch(() => undefined);
+const PAGE_READY_MS = 3_000;
+const USES_PAGE = /^browser_(click|type|press_key|select_option|drag|hover)/;
+
+/** Before the first click or typing on a page that just opened, let its scripts arrive (at most PAGE_READY_MS). */
+async function pageReady(d: Driver): Promise<void> {
+  const until = Date.now() + PAGE_READY_MS;
+  while (d.pageAt !== undefined && !d.dialog && Date.now() < until && scriptsLoading(d.netById.values(), d.pageAt, Date.now())) {
+    await new Promise((r) => setTimeout(r, 30));
   }
-  attachedByUs = false;
-  frameSessions.clear();
-  openDialog = undefined;
-  // Always detach (errors ignored): if our flag ever disagreed with reality the banner must still go.
-  await chrome.debugger.detach({ tabId: id }).catch(() => undefined);
+  d.pageAt = undefined;
+}
+
+const REST_MS = 5_000;
+
+/**
+ * Chrome draws a background tab about once a second, and mouse moves and screenshots wait for a drawn
+ * frame. While a screencast runs it draws at full speed, so run one (tiny, its frames are ignored)
+ * for as long as Jolt works in the tab.
+ */
+async function keepDrawing(d: Driver): Promise<void> {
+  d.busy++;
+  clearTimeout(d.restTimer);
+  if (d.drawing || (await chrome.tabs.get(d.id).catch(() => undefined))?.active !== false) return;
+  d.drawing = true;
+  // Not awaited: a page frozen by a dialog must not hold the request up.
+  d.cdp
+    .send("Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 1000 })
+    .catch(() => void (d.drawing = false));
+}
+
+function rest(d: Driver) {
+  if (--d.busy > 0) return;
+  d.restTimer = setTimeout(() => {
+    if (d.drawing) d.cdp.send("Page.stopScreencast").catch(() => undefined);
+    d.drawing = false;
+  }, REST_MS);
+}
+
+/** Attach the tab unless it already is; simultaneous callers share one attempt. */
+function ensure(d: Driver): Promise<void> {
+  if (d.attached && !d.opening) return Promise.resolve();
+  d.opening ??= withTimeout(prepareTab(d), ATTACH_TIMEOUT_MS, "The tab did not respond to the debugger.").finally(() => {
+    d.opening = undefined;
+  });
+  return d.opening;
+}
+
+const removeCursor = (d: Driver) =>
+  void d.cdp.send("Runtime.evaluate", { expression: cursorExpression("remove", 0, 0), silent: true }).catch(() => undefined);
+
+/** Remove the cursor and let go of every tab (hides Chrome's debugging banner). */
+async function releaseTabs() {
+  for (const d of drivers.values()) {
+    d.handoff.finish(false);
+    if (d.attached) removeCursor(d); // not awaited: a hung page (open alert()) must never block the detach below
+    d.attached = false;
+    d.frames.clear();
+    d.dialog = undefined;
+  }
+  // Always detach (errors ignored): if our flags ever disagreed with reality the banner must still go.
+  const ids = new Set([...ownedTabs, ...drivers.keys(), ...(tabId === undefined ? [] : [tabId])]);
+  await Promise.all([...ids].map((id) => chrome.debugger.detach({ tabId: id }).catch(() => undefined)));
 }
 
 // ── socket ──────────────────────────────────────────────────────────────────────────────────────
@@ -592,7 +714,7 @@ function respond(socket: WebSocket, id: string, body: { result?: unknown; error?
 }
 
 async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
-  let msg: { id?: unknown; type?: unknown; payload?: any };
+  let msg: { id?: unknown; type?: unknown; payload?: any; tab?: unknown };
   try {
     msg = JSON.parse(String(raw));
   } catch {
@@ -618,32 +740,42 @@ async function onFrame(socket: WebSocket, raw: unknown, ready: Promise<void>) {
     return;
   }
   if (typeof msg.type !== "string") return;
-  if (!Object.hasOwn(handlers, msg.type)) {
-    respond(socket, msg.id, { error: `Unsupported message type "${msg.type}"` });
-    return;
-  }
+  let d: Driver;
   try {
     await ready; // requests can arrive before the debugger is attached
     await recovering; // ... or while moving off a tab that just closed
+    const id = msg.tab === undefined ? tabId : Number(msg.tab);
+    if (id === undefined) throw new Error("No tab is connected");
+    if (!ownedTabs.has(id)) throw new Error(`Tab ${id} is not one Jolt may use. List them with browser_tabs.`);
+    d = driverOf(id);
+    if (!Object.hasOwn(d.handlers, msg.type)) throw new Error(`Unsupported message type "${msg.type}"`);
+    if (PAGE_CHANGING.includes(msg.type) && d.handoff.message() !== undefined) {
+      throw new Error("The user is doing a step in this tab. Call browser_ask_user again with the same message to wait for them.");
+    }
+    await ensure(d);
   } catch (e) {
     respond(socket, msg.id, { error: errText(e) });
     return;
   }
   const payload = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : {};
-  if (/^browser_(click|press_key)/.test(msg.type)) lastActionAt = Date.now();
+  if (/^browser_(click|press_key)/.test(msg.type)) d.lastActionAt = Date.now();
+  await keepDrawing(d);
   try {
-    respond(socket, msg.id, { result: await handlers[msg.type](payload) });
+    if (USES_PAGE.test(msg.type)) await pageReady(d);
+    respond(socket, msg.id, { result: await d.handlers[msg.type](payload) });
   } catch (e) {
     await recovering; // the action may have closed its own tab: say where Jolt is now along with the error
     // Chrome refuses automation on its own pages (Chrome Web Store, chrome://) even while attached;
     // say so instead of passing on a bare protocol error the AI would keep retrying.
-    const url = tabId === undefined ? undefined : await chrome.tabs.get(tabId).then((t) => t.url).catch(() => undefined);
+    const url = await chrome.tabs.get(d.id).then((t) => t.url).catch(() => undefined);
     const blocked = url !== undefined && !isAutomatable(url);
     respond(socket, msg.id, {
       error: blocked
         ? `BLOCKED_BY_CHROME: Chrome does not let extensions control this page (${hostOf(url) ?? url.split(":")[0]}). Ask the user to do this step by hand, or navigate to a normal website.`
         : errText(e),
     });
+  } finally {
+    rest(d);
   }
 }
 
@@ -717,7 +849,7 @@ function lost(socket: WebSocket) {
   void saveSession();
   void serial(async () => {
     if (!wanted || ws) return;
-    await releaseTab();
+    await releaseTabs();
     scheduleRetry(); // short, jittered delay: a flapping server must not cause a tight loop
   });
 }
@@ -781,7 +913,7 @@ async function attemptConnect(takeover = false): Promise<void> {
     ws = socket;
     activePort = port;
     const ready = withTimeout(
-      prepareTab(target),
+      prepareTab(driverOf(target)),
       ATTACH_TIMEOUT_MS,
       "The page did not respond to the debugger. Close any open dialog on it and try again.",
     );
@@ -815,7 +947,7 @@ async function attemptConnect(takeover = false): Promise<void> {
     setState("connected");
   } catch (e) {
     // Dropped mid-attach: do not leave the debugger on the tab while the UI says "waiting".
-    if (e instanceof NoServerError) await releaseTab();
+    if (e instanceof NoServerError) await releaseTabs();
     throw e;
   } finally {
     attempting = false;
@@ -864,9 +996,7 @@ async function connectNow(targetTab: number, requestedPort?: number, prefer?: nu
   if (requestedPort !== undefined && !isValidPort(requestedPort)) {
     throw new Error("Port must be between 1024 and 65535.");
   }
-  consoleBuf.length = 0; // never expose another tab's/session's console output
-  pageUrl = undefined;
-  handlers = newHandlers();
+  drivers.clear(); // never carry another session's refs or console output over
   tabId = targetTab;
   homeTab = targetTab;
   ownedTabs.clear();
@@ -914,7 +1044,8 @@ async function disconnectNow() {
     socket.onclose = socket.onerror = null;
     socket.close();
   }
-  await releaseTab();
+  await releaseTabs();
+  drivers.clear();
   tabId = undefined;
   homeTab = undefined;
   notice = undefined;
@@ -928,8 +1059,6 @@ async function disconnectNow() {
   rttMs = undefined;
   everLinked = false;
   attempt = 0;
-  consoleBuf.length = 0;
-  waiters.clear();
   await chrome.storage.session.remove("session").catch(() => undefined);
   await chrome.alarms.clear(WAKE_ALARM).catch(() => undefined);
   setState("idle");
@@ -947,8 +1076,8 @@ async function resumeNow() {
     return;
   }
   tabId = session.tabId;
-  homeTab = session.tabId;
-  ownedTabs.add(session.tabId);
+  homeTab = session.home ?? session.tabId;
+  for (const id of [homeTab, session.tabId, ...(session.owned ?? [])]) ownedTabs.add(id);
   targetPort = session.port;
   linkedClient = session.client ?? null;
   activePort = session.port ?? lastPort ?? DEFAULT_PORT;
@@ -956,8 +1085,7 @@ async function resumeNow() {
   everLinked = session.linked;
   since = session.since;
   attempt = 0;
-  handlers = newHandlers();
-  attachedByUs = await weHold(session.tabId);
+  driverOf(session.tabId).attached = await weHold(session.tabId);
   scheduleRetry(true);
 }
 
@@ -984,9 +1112,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (area !== "local" || !changes.showCursor) return;
   cursorOn = changes.showCursor.newValue !== false;
-  if (!cursorOn && attachedByUs) {
-    cdp.send("Runtime.evaluate", { expression: cursorExpression("remove", 0, 0), silent: true }).catch(() => undefined);
-  }
+  if (!cursorOn) for (const d of drivers.values()) if (d.attached) removeCursor(d);
 });
 
 // Registered before the initial resume so a popup status query is answered after it settles.
@@ -1048,9 +1174,14 @@ chrome.runtime.onMessage.addListener((msg: Request, _sender, sendResponse) => {
         // Deliberately outside serial(): the action waiting on this answer is itself in flight.
         if (typeof msg.id === "string") settleApproval(msg.id, msg.ok === true);
         break;
-      case "scan":
-        sendResponse({ ...status(), servers: await scanPorts() });
+      case "handoff":
+        handoffNow()?.handoff.finish(msg.done === true);
+        break;
+      case "scan": {
+        const servers = await scanPorts(); // takes a while: read the status after it, not before
+        sendResponse({ ...status(), servers });
         return;
+      }
       case "status":
         if (ws && state === "connected") ping(ws); // fresh latency for the popup
         break;

@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { loadMacros, macroVars, substitute, validateSteps } from "./macro";
+import { substitute } from "./find-step";
+import { loadMacros, macroVars, validateSteps } from "./macro";
 
 describe("macro helpers", () => {
   it("finds and fills {{vars}} everywhere, verbatim", () => {

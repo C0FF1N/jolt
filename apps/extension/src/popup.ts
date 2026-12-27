@@ -28,6 +28,7 @@ const el = {
   ver: $("ver"),
   auto: $<HTMLInputElement>("auto"),
   approval: $("approval"),
+  approvalTitle: $("approval-h"),
   approvalText: $("approval-text"),
   approve: $<HTMLButtonElement>("approve"),
   deny: $<HTMLButtonElement>("deny"),
@@ -150,8 +151,13 @@ function render() {
   renderTab();
   renderActivity();
   renderAuto();
-  el.approval.hidden = !status.approval;
-  el.approvalText.textContent = status.approval?.summary ?? "";
+  // An action waiting for permission comes first; otherwise a step the AI left to the user.
+  const turn = status.approval ? undefined : status.handoff;
+  el.approval.hidden = !status.approval && !turn;
+  el.approvalTitle.textContent = turn ? "Your turn" : "Your AI is asking permission";
+  el.approvalText.textContent = status.approval?.summary ?? turn ?? "";
+  el.approve.textContent = turn ? "Done" : "Approve";
+  el.deny.textContent = turn ? "Cancel" : "Deny";
 }
 
 /** The linked server's last few actions, newest first. Text only (textContent), never HTML. */
@@ -236,7 +242,10 @@ el.auto.addEventListener("change", () => {
   void chrome.storage.local.set({ autoSites: next });
 });
 
-const answer = (ok: boolean) => status.approval && void ask({ type: "approve", id: status.approval.id, ok });
+const answer = (ok: boolean) => {
+  if (status.approval) void ask({ type: "approve", id: status.approval.id, ok });
+  else if (status.handoff) void ask({ type: "handoff", done: ok });
+};
 el.approve.addEventListener("click", () => answer(true));
 el.deny.addEventListener("click", () => answer(false));
 el.cursor.addEventListener("change", () => void chrome.storage.local.set({ showCursor: el.cursor.checked }));
@@ -254,7 +263,7 @@ el.port.addEventListener("change", () => {
 });
 
 chrome.runtime.onMessage.addListener((m: Push) => {
-  if (m?.type !== "status") return;
+  if (m?.type !== "status" || !m.status) return; // without one it is the popup asking the background
   status = m.status;
   void refreshTabs().then(render);
 });

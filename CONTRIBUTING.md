@@ -41,7 +41,9 @@ is elsewhere. Run them when you change the extension's connection or popup behav
 cd bench
 node src/real-ux.mjs                      # discovery, two clients, cursor, reconnect (screenshots go to bench/results/ux)
 node src/real-smoke.mjs
+node src/real-welcome.mjs                 # setup page: install, copy buttons, first connection
 node src/real-field.mjs                   # zoomed screenshots, viewport, date fields, self-closing popups
+node src/real-flow.mjs                    # disabled targets, loops, parallel tabs, your-turn card, recording
 node src/real-resilience.mjs --idle=45
 ```
 
